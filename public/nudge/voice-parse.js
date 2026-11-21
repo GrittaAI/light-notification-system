@@ -226,11 +226,9 @@ export function parseVoiceTask(input, nowMs) {
       if (due <= nowMs) { const t = parts(istMs(now.y, now.m, now.d) + DAY + 12 * 3_600_000); due = at({ y: t.y, m: t.m, d: t.d }, h24, m24); }
     }
   } else {
-    // a day but no time: 9:00 AM; "today" with no time: 6 PM, or in an hour if that has passed
-    if (dayOffset === 0) {
-      due = at(day, 18, 0);
-      if (due <= nowMs) due = Math.ceil((nowMs + 3_600_000) / 900_000) * 900_000;
-    } else due = at(day, 9, 0);
+    // a day but no time: today = 30 minutes from now (rounded up to 5 min); a later day = 9:00 AM
+    const isToday = day.y === now.y && day.m === now.m && day.d === now.d;
+    due = isToday ? Math.ceil((nowMs + 30 * 60_000) / 300_000) * 300_000 : at(day, 9, 0);
   }
   const past = explicitDay && due < nowMs - 60_000;
   return { title, dueIso: new Date(due).toISOString(), priority, understood: true, past };

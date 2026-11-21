@@ -16,7 +16,8 @@ export interface VoiceResult {
 }
 
 export interface VoiceLlm {
-  parse(text: string, now: Date): Promise<VoiceResult>;
+  /** `tidy`: also correct and tidy the task wording (per-person setting, on by default). */
+  parse(text: string, now: Date, opts?: { tidy?: boolean }): Promise<VoiceResult>;
 }
 
 export interface VoiceLlmConfig {
@@ -37,19 +38,24 @@ const modelReply = z.object({
  * The model only does language: it separates the task from the date/time words and rewrites those in plain English.
  * Date arithmetic (which small models get wrong: weekdays, "parso", "13th") is done by the app's tested parser.
  */
-export function systemPrompt(): string {
+export function systemPrompt(tidy = true): string {
   return [
     'You split one spoken to-do item into JSON. The speaker is in India and may mix English and Hindi (Hinglish, in Latin or Devanagari script).',
     'Reply with ONLY one JSON object, no other text: {"title": string, "when": string or null, "priority": "low"|"medium"|"high"|"urgent" or null}.',
-    'title: the task itself without the date, time, priority or filler like "remind me to"; keep the speaker\'s own words (Hinglish stays Hinglish, in Latin script); capital first letter.',
+    tidy
+      ? 'title: the task as a short, clear, correctly spelled to-do title, without the date, time, priority or filler ("remind me to", "umm", repeated words). Fix grammar and spelling and capitalise names. Keep the speaker\'s language: English stays English, Hinglish stays Hinglish in Latin script; never translate. Keep names, numbers and key words; do not add anything that was not said.'
+      : 'title: the task itself without the date, time, priority or filler like "remind me to"; keep the speaker\'s own words exactly (Hinglish stays Hinglish, in Latin script); capital first letter.',
     'when: ONLY the date and time words, rewritten in simple English using forms like: "today", "tonight", "tomorrow", "day after tomorrow", "on friday", "next friday", "on 13th", "on 13 december", "in 3 days", "at 3:30 pm", "at 9 am", "in 2 hours", "in 30 minutes", "in the morning", "in the afternoon", "in the evening", "at night". Do NOT calculate dates; just translate.',
-    'Hindi: kal = tomorrow, parso = day after tomorrow, aaj = today, subah = morning (am), dopahar = afternoon (pm), shaam = evening (pm), raat = night (pm), baje = o\'clock, saade 3 = 3:30, sava 3 = 3:15, paune 3 = 2:45, 13 tarikh = on 13th, somvar/mangalvar/budhvar/guruvar/shukravar/shanivar/ravivar = monday..sunday.',
+    'Hindi: kal = tomorrow (ALWAYS tomorrow, never today or tonight), parso = day after tomorrow, aaj = today, subah = morning (am), dopahar = afternoon (pm), shaam = evening (pm), raat = night (pm), baje = o\'clock, saade 3 = 3:30, sava 3 = 3:15, paune 3 = 2:45, 13 tarikh = on 13th, somvar/mangalvar/budhvar/guruvar/shukravar/shanivar/ravivar = monday..sunday.',
     'Always write am or pm with a time: from the words (shaam/evening/raat/night/dopahar = pm, subah/morning = am), else from context.',
     'when is null if no date or time is said. Never invent one.',
     'priority only when the speaker says it: urgent/asap/bahut zaruri = urgent, important/zaruri = high, low priority/no rush = low; otherwise null.',
     'Examples:',
     '"parso dopahar saade 3 baje bank jana hai" -> {"title":"Bank jana hai","when":"day after tomorrow at 3:30 pm","priority":null}',
-    '"Get a demo for margin sales on 13th" -> {"title":"Get a demo for margin sales","when":"on 13th","priority":null}',
+    tidy
+      ? '"umm remind me to like send the the invoice to acme corp on 13th" -> {"title":"Send the invoice to Acme Corp","when":"on 13th","priority":null}\n'
+        + '"kal shaam 6 baje client ko call karna hai zaruri" -> {"title":"Client ko call karna","when":"tomorrow at 6 pm","priority":"high"} (Hinglish stays Hinglish; kal = tomorrow)'
+      : '"Get a demo for margin sales on 13th" -> {"title":"Get a demo for margin sales","when":"on 13th","priority":null}',
     '"remind me to call Ravi in 2 hours, it is important" -> {"title":"Call Ravi","when":"in 2 hours","priority":"high"}',
   ].join('\n');
 }
@@ -74,7 +80,7 @@ export function createVoiceLlm(cfg: VoiceLlmConfig): VoiceLlm {
   const url = `${cfg.baseUrl.replace(/\/+$/, '')}/chat/completions`;
   const isNvidia = /(^|\.)nvidia\.com$/i.test(new URL(cfg.baseUrl).hostname);
   return {
-    async parse(text, now) {
+    async parse(text, now, opts) {
       const started = Date.now();
       const res = await doFetch(url, {
         method: 'POST',
@@ -83,7 +89,7 @@ export function createVoiceLlm(cfg: VoiceLlmConfig): VoiceLlm {
           model: cfg.model,
           temperature: 0,
           max_tokens: 300,
-          messages: [{ role: 'system', content: systemPrompt() }, { role: 'user', content: text }],
+          messages: [{ role: 'system', content: systemPrompt(opts?.tidy ?? true) }, { role: 'user', content: text }],
           // NVIDIA-hosted reasoning models (Nemotron) otherwise spend the whole budget "thinking" and return no
           // content. Only sent to NVIDIA: other OpenAI-compatible APIs may reject unknown fields.
           ...(isNvidia && { chat_template_kwargs: { enable_thinking: false } }),

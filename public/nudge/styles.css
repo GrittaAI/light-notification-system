@@ -610,3 +610,24 @@ button.setting, label.setting { width: 100%; text-align: left; cursor: pointer; 
 /* safety net without JavaScript: the veil lifts by itself after 12 s */
 #splash { animation: spAutoHide .6s ease 12s forwards; }
 @keyframes spAutoHide { to { opacity: 0; visibility: hidden; } }
+.voice-orb.muted { background: var(--cal-overdue, #d32f2f); color: #fff; box-shadow: 0 0 0 6px color-mix(in srgb, var(--cal-overdue, #d32f2f) 22%, transparent), var(--shadow-2); }
+
+/* profile pictures */
+.avatar { position: relative; overflow: hidden; }
+.avatar-img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; border-radius: inherit; background: var(--surface-container-high); }
+.avatar.xl { width: 64px; height: 64px; font-size: 22px; flex: none; }
+.photo-row { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
+.photo-row .li-body { flex: 1 1 160px; min-width: 0; }
+
+/* shared tasks */
+.avatar-stack { display: inline-flex; align-items: center; }
+.avatar-stack .avatar { width: 28px; height: 28px; font-size: 11px; box-shadow: 0 0 0 2px var(--surface); }
+.avatar-stack .avatar + .avatar { margin-left: -8px; }
+.avatar.xs { width: 20px; height: 20px; font-size: 9px; }
+.person-chip { gap: 6px; padding-left: 4px; }
+.people-pick .pick-empty { width: 18px; height: 18px; border-radius: 50%; box-shadow: inset 0 0 0 2px var(--outline); }
+.people-pick .owner-row { opacity: .8; }
+.people-pick.inline { max-height: 240px; overflow: auto; border-radius: var(--r-m); background: var(--surface-container); }
+.li-lead .avatar-stack { width: 40px; }
+.li-lead .avatar-stack .avatar { width: 26px; height: 26px; font-size: 10px; }
+.li-lead .avatar-stack .avatar + .avatar { margin-left: -12px; }

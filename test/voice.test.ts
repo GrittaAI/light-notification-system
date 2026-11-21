@@ -19,6 +19,12 @@ describe('voice model reply', () => {
     expect(extractJson('Sure!\n```json\n{"title":"A","when":null}\n```')).toEqual({ title: 'A', when: null });
     expect(() => extractJson('no idea')).toThrow();
   });
+  it('tidy on: the prompt asks to correct the wording but never translate; off: keep the words exactly', () => {
+    expect(systemPrompt(true)).toContain('Fix grammar and spelling');
+    expect(systemPrompt(true)).toContain('never translate');
+    expect(systemPrompt(false)).toContain("keep the speaker's own words exactly");
+    expect(systemPrompt(false)).not.toContain('Fix grammar');
+  });
   it('the prompt asks for translation, not date maths', () => {
     expect(systemPrompt()).toContain('Do NOT calculate dates');
     expect(systemPrompt()).toContain('parso = day after tomorrow');
@@ -100,5 +106,19 @@ describe('POST /api/app/voice-parse', () => {
     const r = await bad.request('POST', '/api/app/voice-parse', { cookie: b, body: { text: 'x' } });
     expect(r.status).toBe(502);
     expect(r.json.error).toBe('could not understand that automatically');
+  });
+});
+
+describe('POST /api/app/voice-parse uses the person\'s AI wording setting', () => {
+  it('passes tidy=false after the person turns it off', async () => {
+    const seen: (boolean | undefined)[] = [];
+    const llm = { async parse(_t: string, _n: Date, o?: { tidy?: boolean }) { seen.push(o?.tidy); return { title: 'X', when: null, priority: null }; } };
+    const t = await setupNudge({ voiceLlm: llm, env: { GOOGLE_OAUTH_CLIENT_ID: undefined } });
+    t.person('ann@example.com', 'member');
+    const ann = await t.loginWithCode('ann@example.com');
+    await t.request('POST', '/api/app/voice-parse', { cookie: ann, body: { text: 'a' } });
+    await t.request('PUT', '/api/app/notify-settings', { cookie: ann, body: { voiceTidy: false } });
+    await t.request('POST', '/api/app/voice-parse', { cookie: ann, body: { text: 'b' } });
+    expect(seen).toEqual([true, false]);
   });
 });

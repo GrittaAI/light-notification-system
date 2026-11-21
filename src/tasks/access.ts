@@ -20,9 +20,10 @@ export interface OwnerEntry {
   id: number;
   name: string;
   level: AccessLevel;
+  avatarAt: string | null;
 }
 
-interface PersonLite { id: number; name: string; active: number }
+interface PersonLite { id: number; name: string; active: number; avatar_at?: string | null }
 
 const person = (db: DB, id: number) =>
   db.prepare(`SELECT id, name, active FROM people WHERE id = ?`).get(id) as PersonLite | undefined;
@@ -54,19 +55,20 @@ export const canEdit = (db: DB, actor: Actor, ownerPersonId: number): boolean =>
 /** Active people whose lists the actor can see, the actor first, then by name. */
 export function visibleOwners(db: DB, actor: Actor): OwnerEntry[] {
   if (!actorActive(db, actor)) return [];
-  const all = db.prepare(`SELECT id, name, active FROM people WHERE active = 1 ORDER BY name COLLATE NOCASE, id`).all() as PersonLite[];
+  const all = db.prepare(`SELECT id, name, active, avatar_at FROM people WHERE active = 1 ORDER BY name COLLATE NOCASE, id`).all() as PersonLite[];
   let out: OwnerEntry[];
+  const entry = (p: PersonLite, level: AccessLevel): OwnerEntry => ({ id: p.id, name: p.name, level, avatarAt: p.avatar_at ?? null });
   if (actor.role === 'superadmin' || actor.role === 'admin') {
-    out = all.map((p) => ({ id: p.id, name: p.name, level: 'edit' as const }));
+    out = all.map((p) => entry(p, 'edit'));
   } else {
     const grants = new Map(
       (db.prepare(`SELECT owner_person_id, level FROM access_grants WHERE grantee_person_id = ?`).all(actor.personId) as
         { owner_person_id: number; level: AccessLevel }[]).map((g) => [g.owner_person_id, g.level]),
     );
     out = all.flatMap((p) => {
-      if (p.id === actor.personId) return [{ id: p.id, name: p.name, level: 'edit' as const }];
+      if (p.id === actor.personId) return [entry(p, 'edit')];
       const level = grants.get(p.id);
-      return level ? [{ id: p.id, name: p.name, level }] : [];
+      return level ? [entry(p, level)] : [];
     });
   }
   return [...out.filter((o) => o.id === actor.personId), ...out.filter((o) => o.id !== actor.personId)];

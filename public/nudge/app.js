@@ -82,9 +82,21 @@ function icon(name, cls) {
   return svg;
 }
 const initials = (name) => (String(name).trim().split(/\s+/).map((w) => w[0]).slice(0, 2).join('') || '?').toUpperCase();
+/** A person's avatar: their photo when they have one (cached; the URL changes when it changes), otherwise initials. */
+function avatar(p, cls) {
+  const el = h('span', { class: 'avatar' + (cls ? ' ' + cls : '') }, initials((p && p.name) || '?'));
+  if (p && p.id && p.avatarAt) {
+    const img = h('img', { class: 'avatar-img', alt: '', decoding: 'async', src: `/api/app/avatars/${p.id}?v=${encodeURIComponent(p.avatarAt)}` });
+    img.addEventListener('error', () => img.remove()); // offline and not cached yet: the initials stay
+    el.append(img);
+  }
+  return el;
+}
 const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
 const nowMs = () => Date.now();
 const nowIso = () => new Date().toISOString();
+/** 30 minutes from now, rounded up to the next 5 minutes (the default time when "today" is picked). */
+const soonIso = () => new Date(Math.ceil((Date.now() + 30 * 60_000) / 300_000) * 300_000).toISOString();
 const store = {
   get(k) { try { return localStorage.getItem(k); } catch { return null; } },
   set(k, v) { try { localStorage.setItem(k, v); } catch { /* storage unavailable */ } },
@@ -170,10 +182,19 @@ function setOutbox(next) {
 
 const ownerOf = (id) => S.owners.find((o) => o.id === id);
 const canEditOwner = (id) => { const o = ownerOf(id); return !!o && o.level === 'edit'; };
+/** A shared task: people on it may work on it even without access to the owner's list. Deleting stays with the owner's list. */
+const onTask = (t) => myOwnerId() !== null && (t.assignees || []).includes(myOwnerId());
+const canEditTask = (t) => canEditOwner(t.ownerPersonId) || onTask(t);
+const canDeleteTask = (t) => canEditOwner(t.ownerPersonId);
+const inList = (t, ownerId) => t.ownerPersonId === ownerId || (t.assignees || []).includes(ownerId);
+/** Someone by id, from the lists or the team (names and pictures for shared tasks). */
+const personLite = (id) => ownerOf(id) || (S.meta.team || []).find((p) => p.id === id) || { id, name: 'Someone', avatarAt: null };
+const firstName = (name) => String(name || '').trim().split(/\s+/)[0] || 'Someone';
 const myOwnerId = () => (S.me && S.me.personId !== null ? S.me.personId : null);
+const meAvatar = (cls) => avatar({ id: myOwnerId(), name: S.me.name || S.me.email, avatarAt: (ownerOf(myOwnerId()) || {}).avatarAt }, cls);
 const pendingFor = (taskId) => S.outbox.some((e) => e.taskId === taskId);
 const isAdmin = () => !!S.me && (S.me.role === 'admin' || S.me.role === 'superadmin');
-const openCount = (ownerId) => [...S.tasks.values()].filter((t) => t.ownerPersonId === ownerId && !t.deleted && t.status !== 'done').length;
+const openCount = (ownerId) => [...S.tasks.values()].filter((t) => inList(t, ownerId) && !t.deleted && t.status !== 'done').length;
 const listTitle = () => {
   const o = ownerOf(S.ownerId);
   if (!o) return 'Tasks';
@@ -211,16 +232,16 @@ function afterLocalWrite(taskId, { list = 'now' } = {}) {
   updateTaskPageState(taskId);
   scheduleSync();
 }
-function createTask({ title, dueAt, priority, notes }) {
+function createTask({ title, dueAt, priority, notes, assignees }) {
   if (!S.active) return undefined;
-  const t = newTask({ id: crypto.randomUUID(), ownerPersonId: S.ownerId, title, dueAt, priority, notes, createdBy: S.me.email }, nowIso());
+  const t = newTask({ id: crypto.randomUUID(), ownerPersonId: S.ownerId, title, dueAt, priority, notes, assignees, createdBy: S.me.email }, nowIso());
   mutate(t, { kind: 'put', body: putBody(t), baseVersion: null, isCreate: true });
   return t;
 }
 function editTask(id, patch) {
   if (!S.active) return;
   const t = S.tasks.get(id);
-  if (!t || !canEditOwner(t.ownerPersonId)) return;
+  if (!t || !canEditTask(t)) return;
   const nt = { ...t, ...patch, updatedAt: nowIso() };
   const keys = Object.keys(patch);
   const list = keys.every((k) => k === 'notes') ? 'none' : keys.every((k) => k === 'notes' || k === 'title') ? 'soon' : 'now';
@@ -229,13 +250,13 @@ function editTask(id, patch) {
 function actOn(id, action, minutes) {
   if (!S.active) return;
   const t = S.tasks.get(id);
-  if (!t || !canEditOwner(t.ownerPersonId)) return;
+  if (!t || !canEditTask(t)) return;
   mutate(applyActionLocal(t, action, nowIso(), minutes), { kind: 'action', action, ...(minutes !== undefined && { minutes }) });
 }
 function deleteTask(id) {
   if (!S.active) return;
   const t = S.tasks.get(id);
-  if (!t || !canEditOwner(t.ownerPersonId)) return;
+  if (!t || !canDeleteTask(t)) return;
   S.tasks.delete(id);
   persist({ tasks: { remove: [id] }, ...setOutbox(enqueue(S.outbox, { taskId: id, kind: 'delete' })) });
   renderStatus();
@@ -313,6 +334,8 @@ async function doSync() {
     // owners first, so a newly granted list is noticed before the pull
     const owners = await api('GET', '/api/app/owners');
     if (stale()) return;
+    // the team (names and pictures) for shared tasks; kept for offline use
+    try { const team = await api('GET', '/api/app/team'); if (!stale()) { S.meta.team = team; persist({ meta: { team } }); } } catch { /* not available for this account */ }
     const freshOwners = newOwnerIds(S.owners, owners);
     const since = S.meta.lastSync;
     const full = needFull || !since;
@@ -337,7 +360,7 @@ async function doSync() {
     // only now commit the owners (a failed pull above retries the new owners next time), then drop tasks of owners no longer visible
     const ownersChanged = JSON.stringify(S.owners) !== JSON.stringify(owners);
     S.owners = owners;
-    const gone = pruneInvisible([...S.tasks.values()], S.owners);
+    const gone = pruneInvisible([...S.tasks.values()], S.owners, pulled.assigned || []);
     for (const id of gone) S.tasks.delete(id);
     persist({ owners: { replace: S.owners }, tasks: { remove: gone } });
     if (!S.owners.some((o) => o.id === S.ownerId)) chooseOwner();
@@ -549,8 +572,8 @@ function taskActions(taskId) {
         : listItem({ lead: icon('circle-check-big'), head: 'Mark as done', onclick: () => { close(); markDone(taskId); } }),
       !done && listItem({ lead: icon('alarm-clock'), head: 'Snooze', trail: icon('chevron-right', 'sm'), onclick: () => snoozeSheet(taskId) }),
       listItem({ lead: icon('square-pen'), head: 'Open details', onclick: () => { close(); location.hash = '#/t/' + encodeURIComponent(taskId); } }),
-      h('div', { class: 'sheet-divider' }),
-      listItem({ lead: icon('trash-2'), head: 'Delete', cls: 'danger', onclick: () => confirmDelete(taskId) })));
+      canDeleteTask(t) && h('div', { class: 'sheet-divider' }),
+      canDeleteTask(t) && listItem({ lead: icon('trash-2'), head: 'Delete', cls: 'danger', onclick: () => confirmDelete(taskId) })));
 }
 
 /**
@@ -561,7 +584,7 @@ function newTaskSheet(opts) {
   if (S.ownerId === null || !canEditOwner(S.ownerId)) return;
   if (!opts || opts instanceof Event) opts = {};
   const voice = opts.voice || null;
-  const st = { due: opts.dueIso ? { key: 'pick', iso: opts.dueIso } : null, priority: opts.priority || 'medium' };
+  const st = { due: opts.dueIso ? { key: 'pick', iso: opts.dueIso } : null, priority: opts.priority || 'medium', assignees: [], picking: false };
   const content = h('div', {});
   const close = openSheet(content, { label: 'New task', keepOpen: true });
   const title = h('textarea', { class: 'title-input', id: 'nt-title', rows: '1', maxlength: '200', placeholder: 'What needs doing?', 'aria-label': 'Task title', 'data-autofocus': !voice });
@@ -582,6 +605,24 @@ function newTaskSheet(opts) {
       onclick: () => { st.priority = p; draw(); } }, icon('flag', `p-${p}-c`), l)));
     addBtn.disabled = !title.value.trim();
   };
+  // share with team members: chips for who is chosen, and an inline list (a second sheet would replace this one)
+  const shareBox = h('div', { class: 'stack' });
+  const drawShare = () => {
+    const team = (S.meta.team || []).filter((p) => p.id !== S.ownerId);
+    fill(shareBox,
+      h('div', { class: 'chip-row' },
+        st.assignees.map((id) => h('button', { type: 'button', class: 'chip person-chip', 'aria-label': `Remove ${personLite(id).name}`,
+          onclick: () => { st.assignees = st.assignees.filter((x) => x !== id); drawShare(); } }, avatar(personLite(id), 'xs'), firstName(personLite(id).name), icon('x', 'xs'))),
+        h('button', { type: 'button', class: 'chip', id: 'nt-share', 'aria-expanded': String(st.picking), onclick: () => { st.picking = !st.picking; drawShare(); } },
+          icon(st.picking ? 'chevron-up' : 'users', 'xs'), st.picking ? 'Done' : st.assignees.length ? 'Add more' : 'Add people')),
+      st.picking && h('div', { class: 'list people-pick inline' }, team.map((p) => listItem({
+        lead: avatar(p, 'sm'), head: p.name + (p.id === myOwnerId() ? ' (you)' : ''),
+        trail: st.assignees.includes(p.id) ? icon('circle-check-big', 'sm') : h('span', { class: 'pick-empty' }),
+        attrs: { role: 'checkbox', 'aria-checked': String(st.assignees.includes(p.id)) },
+        onclick: () => { st.assignees = st.assignees.includes(p.id) ? st.assignees.filter((x) => x !== p.id) : [...st.assignees, p.id]; drawShare(); },
+      }))));
+  };
+  drawShare();
   const inlinePick = h('div', { class: 'field', hidden: true });
   const dueSheetInline = () => {
     const input = h('input', { class: 'input', type: 'datetime-local', id: 'nt-due', 'aria-label': 'Due date and time (IST)' });
@@ -595,7 +636,7 @@ function newTaskSheet(opts) {
   const submit = () => {
     const text = title.value.trim();
     if (!text) return;
-    createTask({ title: text, dueAt: st.due ? st.due.iso : null, priority: st.priority, notes: notesIn.value.trim() });
+    createTask({ title: text, dueAt: st.due ? st.due.iso : null, priority: st.priority, notes: notesIn.value.trim(), assignees: st.assignees });
     close();
     toast(st.due ? `Task added · due ${fmtDateTime(Date.parse(st.due.iso), nowMs())}` : 'Task added');
   };
@@ -612,7 +653,8 @@ function newTaskSheet(opts) {
       title,
       notesIn,
       h('div', { class: 'stack' }, h('span', { class: 'field-label' }, 'Due'), dueRow, inlinePick),
-      h('div', { class: 'stack' }, h('span', { class: 'field-label' }, 'Priority'), prioRow)),
+      h('div', { class: 'stack' }, h('span', { class: 'field-label' }, 'Priority'), prioRow),
+      (S.meta.team || []).some((p) => p.id !== S.ownerId) && h('div', { class: 'stack' }, h('span', { class: 'field-label' }, 'Share with'), shareBox)),
     h('div', { class: 'sheet-actions' }, h('button', { type: 'button', class: 'btn text', onclick: close }, 'Cancel'), addBtn));
   draw();
   autoRows(title, 4);
@@ -736,16 +778,21 @@ function voiceSheet() {
     }
   }
 
+  // Android stops listening on every pause and only restarts on a tap: show a red, muted mic that says "tap to talk"
   function pause() {
     state = 'paused';
     orb.classList.remove('listening');
-    orb.setAttribute('aria-label', 'Keep talking');
-    status.textContent = transcript() ? 'Paused. Tap the mic to keep talking, or tap Done.' : 'Paused. Tap the mic and speak.';
+    orb.classList.add('muted');
+    fill(orb, icon('mic-off'));
+    orb.setAttribute('aria-label', 'Microphone paused. Tap to talk');
+    status.textContent = transcript() ? 'Mic paused. Tap the red mic to keep talking, or tap Done.' : 'Mic paused. Tap the red mic to talk.';
   }
   function resume() {
     if (state !== 'paused') return;
     state = 'listening';
+    orb.classList.remove('muted');
     orb.classList.add('listening');
+    fill(orb, icon('mic'));
     orb.setAttribute('aria-label', 'Done speaking');
     status.textContent = 'Listening… tap Done when you finish';
     startSession(); // runs inside the tap, so Android allows it
@@ -1020,7 +1067,7 @@ const layout = () => (mqLarge.matches ? 'large' : mqExpanded.matches ? 'expanded
 function renderAll(soft) {
   if (!S.me || !S.active) return; // a signed-out or stolen tab never rebuilds the app
   const r = route();
-  const key = layout() + '|' + S.owners.map((o) => o.id + o.level).join(',') + '|' + S.ownerId + '|' + S.me.personId;
+  const key = layout() + '|' + S.owners.map((o) => o.id + o.level + (o.avatarAt || '')).join(',') + '|' + S.ownerId + '|' + S.me.personId;
   if (!view.app || !view.app.isConnected || view.shellKey !== key) { buildShell(); view.shellKey = key; view.route = null; }
   renderStatus();
   const split = layout() === 'large' && r.name === 'task';
@@ -1053,7 +1100,7 @@ function buildShell() {
   view.title = h('h1', {});
   const who = h('button', { type: 'button', class: 'who', onclick: ownersSheet, 'aria-label': 'Switch list' });
   const avatarBtn = h('button', { type: 'button', class: 'icon-btn avatar-btn', 'aria-label': 'Account and settings', onclick: openMenu },
-    h('span', { class: 'avatar sm' }, initials(S.me.name || S.me.email)));
+    meAvatar('sm'));
   view.who = who;
   view.header = h('header', { class: 'topbar' }, who, view.title, view.status, avatarBtn);
   view.content = h('main', { class: 'content', id: 'main', tabindex: '-1' });
@@ -1073,7 +1120,7 @@ function buildShell() {
     h('div', { class: 'sheet-divider' }),
     admin && h('a', { class: 'nav-item', href: '#/admin', 'data-nav': 'admin' }, icon('settings'), h('span', { class: 'nav-text' }, 'Admin')),
     h('a', { class: 'nav-item', href: '#/nudges', 'data-nav': 'nudges' }, icon('bell-ring'), h('span', { class: 'nav-text' }, 'My nudges')),
-    h('div', { class: 'user-card' }, h('span', { class: 'avatar' }, initials(S.me.name || S.me.email)),
+    h('div', { class: 'user-card' }, meAvatar(),
       h('span', { class: 'li-body' }, h('span', { class: 'title-s' }, S.me.name || S.me.email), h('span', { class: 'small muted' }, S.me.email)),
       h('button', { type: 'button', class: 'icon-btn', 'aria-label': 'Sign out', onclick: signOut }, icon('log-out'))));
   view.app = h('div', { class: 'app' }, view.drawer, h('div', { class: 'main-col' }, view.header, view.content, view.fab), view.detail);
@@ -1090,7 +1137,7 @@ function renderNav(r) {
   for (const o of S.owners) {
     const mine = o.id === myOwnerId();
     view.drawerLists.append(h('button', { type: 'button', class: 'nav-item', 'data-owner': o.id, 'aria-current': String((r.name === 'home' || r.name === 'task') && o.id === S.ownerId), onclick: () => selectOwner(o.id) },
-      h('span', { class: 'avatar' }, initials(o.name)), h('span', { class: 'nav-text' }, mine ? 'My tasks' : o.name),
+      avatar(o), h('span', { class: 'nav-text' }, mine ? 'My tasks' : o.name),
       o.level === 'view' && h('span', { class: 'sr-only' }, 'view only'), o.level === 'view' && icon('eye', 'xs'),
       h('span', { class: 'nav-count' }, String(openCount(o.id) || ''))));
   }
@@ -1139,7 +1186,7 @@ function ownersSheet() {
   const close = openSheet(content, { label: 'Lists' });
   content.append(...sheetHead('Lists', 'Your own list and the lists shared with you'),
     h('div', { class: 'list' }, S.owners.map((o) => listItem({
-      lead: h('span', { class: 'avatar' }, initials(o.name)), head: o.id === myOwnerId() ? 'My tasks' : o.name,
+      lead: avatar(o), head: o.id === myOwnerId() ? 'My tasks' : o.name,
       sub: [`${openCount(o.id)} open`, o.level === 'view' ? ' · View only' : ''].join(''),
       trail: o.id === S.ownerId ? icon('check', 'sm') : null, attrs: { 'aria-current': String(o.id === S.ownerId) },
       onclick: () => { close(); selectOwner(o.id); },
@@ -1150,7 +1197,7 @@ function openMenu() {
   const content = h('div', {});
   const close = openSheet(content, { label: 'Account' });
   content.append(
-    h('div', { class: 'sheet-head' }, h('span', { class: 'avatar' }, initials(S.me.name || S.me.email)),
+    h('div', { class: 'sheet-head' }, meAvatar(),
       h('div', { class: 'li-body' }, h('span', { class: 'title-m' }, S.me.name || S.me.email), h('span', { class: 'muted' }, S.me.email))),
     h('div', { class: 'list' },
       S.owners.length > 1 && listItem({ lead: icon('users'), head: 'Switch list', trail: icon('chevron-right', 'sm'), onclick: () => ownersSheet() }),
@@ -1207,7 +1254,7 @@ async function wipeCaches() {
 
 // ---------- home ----------
 function ownerTasks() {
-  return [...S.tasks.values()].filter((t) => t.ownerPersonId === S.ownerId && !t.deleted);
+  return [...S.tasks.values()].filter((t) => inList(t, S.ownerId) && !t.deleted);
 }
 
 function renderHome() {
@@ -1266,7 +1313,8 @@ function renderCalendar(box) {
   const dayTasks = tasksOnDay(tasks, S.cal.sel);
   const editable = canEditOwner(S.ownerId);
   const canAddHere = editable && S.cal.sel >= todayKey;
-  const addForDay = () => newTaskSheet(S.cal.sel > todayKey ? { dueIso: new Date(dayKeyStart(S.cal.sel) + 9 * 3_600_000).toISOString() } : undefined);
+  // a picked day presets the time: today = 30 minutes from now, a later day = 9:00 AM
+  const addForDay = () => newTaskSheet({ dueIso: S.cal.sel === todayKey ? soonIso() : new Date(dayKeyStart(S.cal.sel) + 9 * 3_600_000).toISOString() });
   const undated = tasks.filter((t) => !t.deleted && !t.dueAt && t.status !== 'done').length;
   const dayTitle = S.cal.sel === todayKey ? `Today · ${fmtDayKey(S.cal.sel)}` : fmtDayKey(S.cal.sel);
   box.append(...[
@@ -1307,7 +1355,7 @@ function section(key, title, tasks, cls, collapsible) {
 }
 
 function homeListKey() {
-  const rows = ownerTasks().map((t) => [t.id, t.title, t.status, t.priority, t.dueAt, t.snoozedUntil, t.completedAt,
+  const rows = ownerTasks().map((t) => [t.id, t.title, t.status, t.priority, t.dueAt, t.snoozedUntil, t.completedAt, (t.assignees || []).join('.'),
     (t.checklist || []).map((c) => (c.done ? 1 : 0)).join('')].join('\u0001'));
   return JSON.stringify([rows, S.ownerId, S.showDone, S.homeView, S.cal, S.loaded, S.online, S.me && S.me.personId,
     route().name === 'task' ? route().id : null, Math.floor(nowMs() / 60_000), canEditOwner(S.ownerId)]);
@@ -1397,7 +1445,10 @@ function attachSwipe(wrap, row, link, t) {
 
 function taskRow(t) {
   const now = nowMs();
-  const editable = canEditOwner(t.ownerPersonId);
+  const editable = canEditTask(t);
+  // a shared task names the others on it ("with Ravi +1"), from the point of view of the list being shown
+  const others = [t.ownerPersonId, ...(t.assignees || [])].filter((id) => id !== S.ownerId);
+  const shared = (t.assignees || []).length > 0 && others.length > 0;
   const done = t.status === 'done';
   const chip = t.dueAt && !done ? dueChip(t.dueAt, now) : null;
   const prog = checklistProgress(t);
@@ -1407,6 +1458,7 @@ function taskRow(t) {
     t.dueAt && done && h('span', { class: 'meta' }, icon('check'), `Done ${t.completedAt ? fmtDateTime(Date.parse(t.completedAt), now) : ''}`.trim()),
     isSnoozed(t, now) && h('span', { class: 'meta' }, icon('alarm-clock'), `Snoozed · ${fmtTime(Date.parse(t.snoozedUntil))}`),
     prog && h('span', { class: 'meta' }, icon('list-checks'), `${prog.done}/${prog.total}`),
+    shared && h('span', { class: 'meta' }, icon('users'), `with ${firstName(personLite(others[0]).name)}${others.length > 1 ? ` +${others.length - 1}` : ''}`),
     (t.priority === 'high' || t.priority === 'urgent') && h('span', { class: 'meta' }, icon('flag', `p-${t.priority}-c`), cap(t.priority)),
     t.version === 0 && h('span', { class: 'meta' }, icon('cloud-off'), 'Not synced'),
   ];
@@ -1466,9 +1518,9 @@ function renderTask(id) {
       : h('div', { 'aria-hidden': 'true' }, h('div', { class: 'skeleton' }), h('div', { class: 'skeleton' })));
     return;
   }
-  const editable = canEditOwner(t.ownerPersonId);
+  const editable = canEditTask(t);
   const refs = {};
-  const owner = ownerOf(t.ownerPersonId);
+  const owner = ownerOf(t.ownerPersonId) || personLite(t.ownerPersonId);
   refs.save = h('span', { class: 'save-state', 'aria-live': 'polite' });
 
   const title = h('textarea', { class: 'title-input', rows: '1', maxlength: '200', 'aria-label': 'Title', disabled: !editable });
@@ -1485,6 +1537,8 @@ function renderTask(id) {
   refs.prioVal = h('span', { class: 'li-val' });
   refs.prioIcon = h('span', {});
   refs.snoozeVal = h('span', { class: 'li-val' });
+  refs.peopleLead = h('span', { class: 'avatar-stack' });
+  refs.peopleVal = h('span', { class: 'li-val' });
   const prop = (lead, label, val, onclick) => listItem({ lead, head: label, sub: val, onclick: editable ? onclick : undefined, trail: editable ? icon('chevron-right', 'sm') : null });
 
   const notes = h('textarea', { class: 'textarea', id: 'notes', maxlength: '10000', placeholder: 'Add notes…', 'aria-label': 'Notes', disabled: !editable });
@@ -1517,7 +1571,7 @@ function renderTask(id) {
   } });
   refs.snoozeBtn = h('button', { type: 'button', class: 'btn tonal big', disabled: !editable, onclick: () => snoozeSheet(id) }, icon('alarm-clock'), 'Snooze');
 
-  const more = h('button', { type: 'button', class: 'icon-btn', 'aria-label': 'Delete task', title: 'Delete task', disabled: !editable,
+  const more = h('button', { type: 'button', class: 'icon-btn', 'aria-label': 'Delete task', title: 'Delete task', disabled: !canDeleteTask(t),
     onclick: () => confirmDelete(id, () => { location.hash = '#/'; }) }, icon('trash-2'));
   fill(mount,
     h('div', { class: 'page-head' }, backBtn, h('span', { class: 'spacer' }), refs.save, more),
@@ -1529,7 +1583,8 @@ function renderTask(id) {
         prop(icon('calendar'), 'Due', refs.dueVal, () => dueSheet(S.tasks.get(id).dueAt, (iso) => editTask(id, { dueAt: iso }))),
         prop(refs.prioIcon, 'Priority', refs.prioVal, () => prioritySheet(S.tasks.get(id).priority, (p) => editTask(id, { priority: p }))),
         prop(icon('alarm-clock'), 'Snooze', refs.snoozeVal, () => snoozeSheet(id)),
-        listItem({ lead: h('span', { class: 'avatar sm' }, initials(owner ? owner.name : '?')), head: 'List', sub: h('span', { class: 'li-val' }, owner ? (owner.id === myOwnerId() ? 'My tasks' : owner.name) : 'Unknown') })),
+        prop(refs.peopleLead, 'People', refs.peopleVal, () => peopleSheet(id)),
+        listItem({ lead: owner ? avatar(owner, 'sm') : h('span', { class: 'avatar sm' }, '?'), head: 'List', sub: h('span', { class: 'li-val' }, owner ? (owner.id === myOwnerId() ? 'My tasks' : owner.name) : 'Unknown') })),
       h('div', {}, h('div', { class: 'block-label' }, icon('pencil', 'sm'), 'Notes'), notes),
       h('div', {}, h('div', { class: 'block-label' }, icon('list-checks', 'sm'), 'Checklist', h('span', { class: 'spacer' }), refs.clNote),
         h('div', { class: 'card' }, refs.checklist, refs.clAddRow)),
@@ -1591,6 +1646,49 @@ function renderChecklist(id, refs, focusLast) {
 }
 
 /** Brings the visible controls in line with the stored task. Text fields are only touched when not focused. */
+/** The People row: avatars and names of everyone on the task (owner first). */
+function drawPeople(t, refs) {
+  const ids = [t.ownerPersonId, ...(t.assignees || [])];
+  fill(refs.peopleLead, ids.slice(0, 2).map((i) => avatar(personLite(i), 'sm')));
+  refs.peopleVal.textContent = ids.length === 1 ? `Only ${ids[0] === myOwnerId() ? 'you' : firstName(personLite(ids[0]).name)} · tap to share`
+    : ids.map((i) => (i === myOwnerId() ? 'You' : firstName(personLite(i).name))).join(', ');
+}
+
+/** Who is on the task: everyone listed gets it in their own list and their own WhatsApp nudge. */
+function peopleSheet(id) {
+  const t = S.tasks.get(id);
+  if (!t || !canEditTask(t)) return;
+  const team = (S.meta.team || []).filter((p) => p.id !== t.ownerPersonId);
+  const chosen = new Set(t.assignees || []);
+  let query = '';
+  const content = h('div', {});
+  const close = openSheet(content, { label: 'People on this task', keepOpen: true });
+  const list = h('div', { class: 'list people-pick', role: 'group', 'aria-label': 'Team members' });
+  const draw = () => {
+    const q = query.trim().toLowerCase();
+    fill(list,
+      listItem({ lead: avatar(personLite(t.ownerPersonId)), head: personLite(t.ownerPersonId).name, sub: 'Owner', trail: icon('check', 'sm'), cls: 'owner-row' }),
+      team.filter((p) => !q || p.name.toLowerCase().includes(q)).map((p) => listItem({
+        lead: avatar(p), head: p.name + (p.id === myOwnerId() ? ' (you)' : ''), trail: chosen.has(p.id) ? icon('circle-check-big', 'sm') : h('span', { class: 'pick-empty' }),
+        attrs: { role: 'checkbox', 'aria-checked': String(chosen.has(p.id)) },
+        onclick: () => { if (chosen.has(p.id)) chosen.delete(p.id); else chosen.add(p.id); draw(); },
+      })),
+      !team.length && h('p', { class: 'small muted card-pad' }, S.online ? 'No one else in the team yet.' : 'Connect to the internet once to load the team.'));
+  };
+  content.append(...sheetHead('People on this task', 'Everyone here sees the task and gets their own WhatsApp nudge'),
+    h('div', { class: 'sheet-body' },
+      h('label', { class: 'search' }, icon('search', 'sm'), h('input', { type: 'search', placeholder: 'Search the team', 'aria-label': 'Search the team', oninput: (ev) => { query = ev.target.value; draw(); } })),
+      list),
+    h('div', { class: 'sheet-actions' },
+      h('button', { type: 'button', class: 'btn text', onclick: close }, 'Cancel'),
+      h('button', { type: 'button', class: 'btn', id: 'people-save', onclick: () => {
+        const next = [...chosen];
+        close();
+        if (next.join() !== (t.assignees || []).join()) { editTask(id, { assignees: next }); toast(next.length ? 'Shared' : 'No longer shared'); }
+      } }, 'Save')));
+  draw();
+}
+
 function refreshTaskPage(id, force) {
   if (!taskPage || taskPage.id !== id) return;
   const t = S.tasks.get(id);
@@ -1618,7 +1716,9 @@ function refreshTaskPage(id, force) {
     clear(refs.doneBtn).append(icon(t.status === 'done' ? 'rotate-ccw' : 'circle-check-big'), t.status === 'done' ? 'Reopen' : 'Mark as done');
     refs.doneBtn.className = 'btn big' + (t.status === 'done' ? ' tonal' : '');
   }
-  const clKey = JSON.stringify(t.checklist || []) + '|' + canEditOwner(t.ownerPersonId);
+  const peopleKey = [t.ownerPersonId, ...(t.assignees || [])].join('.');
+  if (refs.peopleKey !== peopleKey) { refs.peopleKey = peopleKey; drawPeople(t, refs); }
+  const clKey = JSON.stringify(t.checklist || []) + '|' + canEditTask(t);
   if (force || (refs.clKey !== clKey && !refs.checklist.contains(focused))) { refs.clKey = clKey; renderChecklist(id, refs); }
   updateTaskPageState(id);
   // the timeline follows the server version: reload it when a sync brought a newer one, but not while typing
@@ -1643,7 +1743,11 @@ const ACTIVITY = {
 };
 function activityText(a) {
   const d = a.details || {};
-  if (a.action === 'update') return `Edited ${(d.fields || []).join(', ') || 'task'}`;
+  if (a.action === 'update' && d.assignees && (d.fields || []).length === 1) {
+    const names = (ids) => ids.map((i) => firstName(personLite(i).name)).join(', ');
+    return [d.assignees.added.length && `Added ${names(d.assignees.added)}`, d.assignees.removed.length && `Removed ${names(d.assignees.removed)}`].filter(Boolean).join(' · ');
+  }
+  if (a.action === 'update') return `Edited ${(d.fields || []).map((f) => (f === 'assignees' ? 'people' : f)).join(', ') || 'task'}`;
   if (a.action === 'snooze' && d.changes && d.changes.snoozedUntil && d.changes.snoozedUntil.to) {
     return `Snoozed until ${fmtDateTime(Date.parse(d.changes.snoozedUntil.to), nowMs())}`;
   }
@@ -1668,7 +1772,11 @@ async function loadActivity(id, refs) {
 }
 
 // ---------- admin ----------
-function ctxForAdmin() { return { h, clear, icon, api, toast, openSheet, sheetHead, listItem, S }; }
+/** After a profile change (photo): reload the people list so every avatar updates. */
+async function refreshOwners() {
+  try { S.owners = await api('GET', '/api/app/owners'); persist({ owners: { replace: S.owners } }); view.shellKey = null; renderAll(false); } catch { /* next sync */ }
+}
+function ctxForAdmin() { return { h, clear, icon, api, toast, openSheet, sheetHead, listItem, S, avatar, refreshOwners }; }
 function renderNudges(r) {
   clear(view.detail);
   view.content.className = 'content page';
@@ -1775,7 +1883,7 @@ async function boot() {
     S.tasks = new Map((await idb.getAll('tasks')).map((t) => [t.id, t]));
     S.owners = await idb.getAll('owners');
     S.outbox = (await idb.getAll('outbox')).sort((a, b) => a.seq - b.seq);
-    for (const k of ['lastSync', 'me', 'nudgeTarget']) { const v = await idb.getMeta(k); if (v !== undefined) S.meta[k] = v; }
+    for (const k of ['lastSync', 'me', 'nudgeTarget', 'team']) { const v = await idb.getMeta(k); if (v !== undefined) S.meta[k] = v; }
     cachedMe = S.meta.me;
     splashProgress(70);
   } catch {

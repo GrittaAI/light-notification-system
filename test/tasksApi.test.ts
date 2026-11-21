@@ -110,7 +110,7 @@ describe('tasks API: sync pull', () => {
     const { t, ann, bob, annC } = await twoUsers();
     t.db.prepare(`INSERT INTO access_grants (grantee_person_id, owner_person_id, level, created_by, created_at) VALUES (?, ?, 'view', 'x', 't')`).run(ann.id, bob.id);
     expect((await t.request('GET', '/api/app/owners', { cookie: annC })).json).toEqual([
-      { id: ann.id, name: 'ann', level: 'edit' }, { id: bob.id, name: 'bob', level: 'view' },
+      { id: ann.id, name: 'ann', level: 'edit', avatarAt: null }, { id: bob.id, name: 'bob', level: 'view', avatarAt: null },
     ]);
   });
 

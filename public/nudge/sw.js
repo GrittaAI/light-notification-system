@@ -37,6 +37,18 @@ self.addEventListener('fetch', (event) => {
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
+  // profile pictures: the URL changes with the picture (?v=), so a cached copy is always right and works offline
+  if (url.pathname.startsWith('/api/app/avatars/')) {
+    event.respondWith((async () => {
+      const cache = await caches.open('nudge-avatars');
+      const hit = await cache.match(req);
+      if (hit) return hit;
+      const res = await fetch(req);
+      if (res.ok) cache.put(req, res.clone());
+      return res;
+    })());
+    return;
+  }
   if (url.pathname === '/api' || url.pathname.startsWith('/api/')) return; // API responses are never cached
   const isNav = req.mode === 'navigate';
   const path = isNav ? '/' : url.pathname;

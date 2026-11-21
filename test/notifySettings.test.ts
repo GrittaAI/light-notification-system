@@ -46,12 +46,20 @@ describe('personal notification settings API', () => {
     } });
     expect(put.status).toBe(200);
     expect(put.json.prefs).toEqual({ whatsapp: '919822222222', notifyTarget: 'group', notifyGroupId: OTHER, leadMinutes: 30, repeatMinutes: 15,
-      quietHours: { enabled: true, start: '22:00', end: '08:00' } });
+      quietHours: { enabled: true, start: '22:00', end: '08:00' }, voiceTidy: true });
     // back to the team default
     const reset = await t.request('PUT', '/api/app/notify-settings', { cookie: annC, body: { leadMinutes: null, repeatMinutes: null, quietHours: null, notifyTarget: 'default' } });
     expect(reset.json.prefs).toMatchObject({ leadMinutes: null, repeatMinutes: null, quietHours: null, notifyTarget: 'default', notifyGroupId: null, whatsapp: '919822222222' });
     const audit = t.db.prepare(`SELECT COUNT(*) n FROM audit_log WHERE action = 'person_notify_update'`).get() as { n: number };
     expect(audit.n).toBe(2);
+  });
+
+  it('each person turns AI wording for voice tasks on or off (on by default), and the model is told', async () => {
+    const { t, annC } = await setup();
+    expect((await t.request('GET', '/api/app/notify-settings', { cookie: annC })).json.prefs.voiceTidy).toBe(true);
+    const off = await t.request('PUT', '/api/app/notify-settings', { cookie: annC, body: { voiceTidy: false } });
+    expect(off.json.prefs.voiceTidy).toBe(false);
+    expect((await t.request('PUT', '/api/app/notify-settings', { cookie: annC, body: { voiceTidy: 'no' } })).status).toBe(400);
   });
 
   it('validates every write', async () => {

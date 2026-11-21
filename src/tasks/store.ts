@@ -27,6 +27,8 @@ export interface TaskRow {
   updatedAt: string;
   version: number;
   deletedAt: string | null;
+  /** People on the task besides the owner (shared task). */
+  assignees: number[];
 }
 
 export interface TaskDbRow {
@@ -43,9 +45,26 @@ export function toTask(r: TaskDbRow): TaskRow {
     id: r.id, ownerPersonId: r.owner_person_id, title: r.title, notes: r.notes, status: r.status, priority: r.priority,
     dueAt: r.due_at, checklist, snoozedUntil: r.snoozed_until, completedAt: r.completed_at,
     firstAlertSentAt: r.first_alert_sent_at, lastNotifiedAt: r.last_notified_at, createdBy: r.created_by,
-    createdAt: r.created_at, updatedAt: r.updated_at, version: r.version, deletedAt: r.deleted_at,
+    createdAt: r.created_at, updatedAt: r.updated_at, version: r.version, deletedAt: r.deleted_at, assignees: [],
   };
 }
+
+/** Fills `assignees` for the given tasks in one query. */
+export function withAssignees(db: DB, tasks: TaskRow[]): TaskRow[] {
+  if (tasks.length === 0) return tasks;
+  const byTask = new Map<string, number[]>();
+  const ids = tasks.map((t) => t.id);
+  for (let i = 0; i < ids.length; i += 500) {
+    const chunk = ids.slice(i, i + 500);
+    const rows = db.prepare(`SELECT task_id, person_id FROM task_assignees WHERE task_id IN (${chunk.map(() => '?').join(',')}) ORDER BY added_at, person_id`)
+      .all(...chunk) as { task_id: string; person_id: number }[];
+    for (const r of rows) (byTask.get(r.task_id) ?? byTask.set(r.task_id, []).get(r.task_id)!).push(r.person_id);
+  }
+  return tasks.map((t) => ({ ...t, assignees: byTask.get(t.id) ?? [] }));
+}
+
+export const isAssignee = (db: DB, taskId: string, personId: number | null): boolean =>
+  personId !== null && !!db.prepare(`SELECT 1 FROM task_assignees WHERE task_id = ? AND person_id = ?`).get(taskId, personId);
 
 /** What the API returns: no internal alert bookkeeping; deleted tasks carry deleted:true. */
 export function publicTask(t: TaskRow) {
@@ -79,6 +98,8 @@ export const taskInputSchema = z.object({
   priority: z.enum(['low', 'medium', 'high', 'urgent']).optional(),
   dueAt: isoDate.nullable().optional(),
   checklist: checklistSchema.optional(),
+  /** People on the task besides the owner (replaces the list). */
+  assignees: z.array(z.number().int().positive(), { error: 'Choose people from the team' }).max(20, 'Add at most 20 people').optional(),
   baseVersion: z.number().int().min(1).optional(),
   /** Only `false` is accepted: it undeletes a soft-deleted task. Use DELETE to delete. */
   deleted: z.literal(false, { error: 'Use the delete action to delete a task' }).optional(),
@@ -95,7 +116,7 @@ export function parseTaskInput(input: unknown): TaskInput {
 
 export function getTask(db: DB, id: string): TaskRow | undefined {
   const r = db.prepare(`SELECT * FROM tasks WHERE id = ?`).get(id) as TaskDbRow | undefined;
-  return r && toTask(r);
+  return r && withAssignees(db, [toTask(r)])[0];
 }
 
 /** Tasks of the given owners. With `since`: everything changed at or after it, soft-deleted included. Otherwise non-deleted only. */
@@ -107,8 +128,21 @@ export function listTasks(db: DB, ownerIds: number[], since?: string): TaskRow[]
     ? `SELECT * FROM tasks WHERE owner_person_id IN (${marks}) AND updated_at >= ? ORDER BY updated_at, id`
     : `SELECT * FROM tasks WHERE owner_person_id IN (${marks}) AND deleted_at IS NULL ORDER BY COALESCE(due_at, '9999'), created_at, id`;
   const rows = db.prepare(sql).all(...ownerIds, ...(since ? [since] : [])) as TaskDbRow[];
-  return rows.map(toTask);
+  return withAssignees(db, rows.map(toTask));
 }
+
+/** Tasks shared with this person (they are on it, not the owner). Same `since` rules as listTasks. */
+export function listAssigned(db: DB, personId: number, since?: string): TaskRow[] {
+  const sql = since
+    ? `SELECT t.* FROM tasks t JOIN task_assignees a ON a.task_id = t.id WHERE a.person_id = ? AND t.updated_at >= ? ORDER BY t.updated_at, t.id`
+    : `SELECT t.* FROM tasks t JOIN task_assignees a ON a.task_id = t.id WHERE a.person_id = ? AND t.deleted_at IS NULL ORDER BY COALESCE(t.due_at, '9999'), t.created_at, t.id`;
+  const rows = db.prepare(sql).all(personId, ...(since ? [since] : [])) as TaskDbRow[];
+  return withAssignees(db, rows.map(toTask));
+}
+
+/** Ids of the (non-deleted) tasks shared with this person: the app drops local copies of tasks it was taken off. */
+export const assignedTaskIds = (db: DB, personId: number): string[] =>
+  (db.prepare(`SELECT a.task_id FROM task_assignees a JOIN tasks t ON t.id = a.task_id WHERE a.person_id = ? AND t.deleted_at IS NULL`).all(personId) as { task_id: string }[]).map((r) => r.task_id);
 
 export function listActivity(db: DB, taskId: string, limit = 200) {
   return (db.prepare(`SELECT id, at, actor, action, details FROM task_activity WHERE task_id = ? ORDER BY id DESC LIMIT ?`)
@@ -167,8 +201,12 @@ function addActivity(db: DB, taskId: string, actor: string, action: string, at: 
 
 export type SaveResult = { ok: true; task: TaskRow } | { ok: false; conflict: TaskRow };
 
-/** Writes `next` over `prev` (or inserts it), bumps the version and records activity. All in one transaction. */
-function persist(db: DB, id: string, prev: TaskRow | null, next: Mutable, changed: string[], action: string, actor: string, nowIso: string): TaskRow {
+/**
+ * Writes `next` over `prev` (or inserts it), bumps the version and records activity. All in one transaction.
+ * `assignees`: the new set of people on the task (undefined: unchanged). `rearmed` also re-arms every assignee.
+ */
+function persist(db: DB, id: string, prev: TaskRow | null, next: Mutable, changed: string[], action: string, actor: string, nowIso: string,
+  rearmed = false, assignees?: { set: number[]; added: number[]; removed: number[] }): TaskRow {
   return db.transaction(() => {
     if (!prev) {
       db.prepare(
@@ -186,7 +224,17 @@ function persist(db: DB, id: string, prev: TaskRow | null, next: Mutable, change
         next.snoozedUntil, next.completedAt, next.firstAlertSentAt, next.deletedAt, nowIso, id, prev.version);
       if (info.changes !== 1) throw new Error('task changed concurrently');
     }
-    if (changed.length > 0 || !prev) addActivity(db, id, actor, action, nowIso, activityDetails(prev, next, changed));
+    if (assignees) {
+      const del = db.prepare(`DELETE FROM task_assignees WHERE task_id = ? AND person_id = ?`);
+      for (const p of assignees.removed) del.run(id, p);
+      const ins = db.prepare(`INSERT OR IGNORE INTO task_assignees (task_id, person_id, added_by, added_at) VALUES (?, ?, ?, ?)`);
+      for (const p of assignees.added) ins.run(id, p, actor, nowIso);
+    }
+    // the same re-arm decision (transition) applies to everyone on the task
+    if (rearmed && prev) db.prepare(`UPDATE task_assignees SET first_alert_sent_at = NULL WHERE task_id = ?`).run(id);
+    const details = activityDetails(prev, next, changed);
+    if (assignees && (assignees.added.length || assignees.removed.length)) Object.assign(details, { assignees: { added: assignees.added, removed: assignees.removed } });
+    if (changed.length > 0 || !prev) addActivity(db, id, actor, action, nowIso, details);
     return getTask(db, id)!;
   })();
 }
@@ -214,10 +262,18 @@ export function saveTask(db: DB, id: string, input: TaskInput, actor: { email: s
   const owner = input.ownerPersonId ?? prev?.ownerPersonId ?? actor.personId;
   if (owner === null || owner === undefined) throw new Error('owner required'); // callers validate this first
   patch.ownerPersonId = owner;
-  const { next, changed } = transition(prev, patch, nowIso);
+  const { next, changed, rearmed } = transition(prev, patch, nowIso);
+  // people on the task: never the owner, no duplicates; an owner change drops the new owner from the list
+  let assignees: { set: number[]; added: number[]; removed: number[] } | undefined;
+  const current = prev ? prev.assignees : [];
+  const wanted = input.assignees !== undefined ? input.assignees : current;
+  const set = [...new Set(wanted)].filter((p) => p !== next.ownerPersonId);
+  const added = set.filter((p) => !current.includes(p));
+  const removed = current.filter((p) => !set.includes(p));
+  if (added.length || removed.length) { assignees = { set, added, removed }; changed.push('assignees'); }
   const undeleting = prev !== null && prev.deletedAt !== null && next.deletedAt === null;
   const action = !prev ? 'create' : undeleting ? 'undelete' : 'update';
-  return { ok: true, task: persist(db, id, prev, next, changed, action, actor.email, nowIso) };
+  return { ok: true, task: persist(db, id, prev, next, changed, action, actor.email, nowIso, rearmed, assignees) };
 }
 
 export type TaskAction = 'done' | 'reopen' | 'snooze' | 'unsnooze' | 'delete';
@@ -244,7 +300,7 @@ export function applyAction(db: DB, task: TaskRow, action: TaskAction, actor: st
       break;
   }
   if (!patch) return task;
-  const { next, changed } = transition(task, patch, nowIso);
+  const { next, changed, rearmed } = transition(task, patch, nowIso);
   if (changed.length === 0) return task;
-  return persist(db, task.id, task, next, changed, action, actor, nowIso);
+  return persist(db, task.id, task, next, changed, action, actor, nowIso, rearmed);
 }

@@ -241,6 +241,18 @@ export async function runTaskNudges(db: DB, deps: NudgeDeps, now: Date = new Dat
       const t = toTask(r);
       (tasksByOwner.get(t.ownerPersonId) ?? tasksByOwner.set(t.ownerPersonId, []).get(t.ownerPersonId)!).push(t);
     }
+    // shared tasks: each person on a task gets it in their own digest, with their own alert state
+    const shared = db
+      .prepare(
+        `SELECT t.*, a.person_id AS a_person, a.first_alert_sent_at AS a_first, a.last_notified_at AS a_last
+         FROM task_assignees a JOIN tasks t ON t.id = a.task_id JOIN people p ON p.id = a.person_id
+         WHERE p.active = 1 AND t.deleted_at IS NULL AND t.status != 'done' AND t.due_at IS NOT NULL`,
+      )
+      .all() as (TaskDbRow & { a_person: number; a_first: string | null; a_last: string | null })[];
+    for (const r of shared) {
+      const t = { ...toTask(r), firstAlertSentAt: r.a_first, lastNotifiedAt: r.a_last };
+      (tasksByOwner.get(r.a_person) ?? tasksByOwner.set(r.a_person, []).get(r.a_person)!).push(t);
+    }
     const state = new Map<number, NudgeState>(
       (db.prepare(`SELECT owner_person_id, next_digest_at, last_digest_at FROM task_nudge_state`).all() as
         { owner_person_id: number; next_digest_at: string | null; last_digest_at: string | null }[])
@@ -269,10 +281,13 @@ export async function runTaskNudges(db: DB, deps: NudgeDeps, now: Date = new Dat
       }
       try {
         db.transaction(() => {
-          const alert = db.prepare(`UPDATE tasks SET first_alert_sent_at = ? WHERE id = ? AND first_alert_sent_at IS NULL`);
-          for (const id of d.newTaskIds) alert.run(nowIso, id);
-          const notified = db.prepare(`UPDATE tasks SET last_notified_at = ? WHERE id = ?`);
-          for (const id of d.taskIds) notified.run(nowIso, id);
+          // the alert state belongs to this person: the owner's on the task row, anyone else's on their task_assignees row
+          const alert = db.prepare(`UPDATE tasks SET first_alert_sent_at = ? WHERE id = ? AND owner_person_id = ? AND first_alert_sent_at IS NULL`);
+          const alertShared = db.prepare(`UPDATE task_assignees SET first_alert_sent_at = ? WHERE task_id = ? AND person_id = ? AND first_alert_sent_at IS NULL`);
+          for (const id of d.newTaskIds) { alert.run(nowIso, id, d.ownerId); alertShared.run(nowIso, id, d.ownerId); }
+          const notified = db.prepare(`UPDATE tasks SET last_notified_at = ? WHERE id = ? AND owner_person_id = ?`);
+          const notifiedShared = db.prepare(`UPDATE task_assignees SET last_notified_at = ? WHERE task_id = ? AND person_id = ?`);
+          for (const id of d.taskIds) { notified.run(nowIso, id, d.ownerId); notifiedShared.run(nowIso, id, d.ownerId); }
           db.prepare(
             `INSERT INTO task_nudge_state (owner_person_id, next_digest_at, last_digest_at) VALUES (?, ?, ?)
              ON CONFLICT(owner_person_id) DO UPDATE SET next_digest_at = excluded.next_digest_at, last_digest_at = excluded.last_digest_at`,

@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { type AuthDeps, createAuth, HttpError } from '../admin/auth.js';
 import { handleAuthRoute } from '../http/auth-routes.js';
+import { getAvatar } from '../people.js';
 import {
   apiSegments, checkCsrf, createServerShell, listenServer, NUDGE_CSP, readJsonBody, sendResult, type StaticFiles,
 } from '../http/common.js';
@@ -88,6 +89,15 @@ export function createNudgeServer(deps: NudgeServerDeps): http.Server {
 
       const user = auth.authenticate(req.headers.cookie);
       if (!user) throw new HttpError(401, 'not signed in');
+      // profile pictures: binary, for signed-in team members only; the URL carries ?v=<avatarAt>, so it can be cached for good
+      if (method === 'GET' && segments[0] === 'app' && segments[1] === 'avatars' && segments.length === 3) {
+        const id = /^\d{1,9}$/.test(segments[2]!) ? Number(segments[2]) : NaN;
+        const img = Number.isFinite(id) ? getAvatar(deps.db, id) : undefined;
+        if (!img) throw new HttpError(404, 'not found');
+        res.writeHead(200, { 'Content-Type': img.type, 'Content-Length': img.bytes.length, 'Cache-Control': 'private, max-age=31536000, immutable', 'X-Content-Type-Options': 'nosniff' });
+        res.end(img.bytes);
+        return;
+      }
       const body = method === 'GET' || method === 'HEAD' ? undefined : await readJsonBody(req);
       const result = await api(user, method, segments, url.searchParams, body);
       // A sliding member session that was just extended gets a fresh cookie lifetime.

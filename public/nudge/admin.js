@@ -77,7 +77,7 @@ function pickerField(ctx, { id, label, value, options, onChange, disabled, title
   });
   return btn;
 }
-const personOption = (ctx, p, me) => ({ value: p.id, label: p.name + (p.id === me ? ' (me)' : ''), sub: p.email, lead: ctx.h('span', { class: 'avatar sm' }, initials(p.name)) });
+const personOption = (ctx, p, me) => ({ value: p.id, label: p.name + (p.id === me ? ' (me)' : ''), sub: p.email, lead: ctx.avatar(p, 'sm') });
 
 const cardTitle = (ctx, ic, text, extra) => ctx.h('div', { class: 'block-label' }, ctx.icon(ic, 'sm'), text, extra && ctx.h('span', { class: 'spacer' }), extra);
 
@@ -234,7 +234,7 @@ async function renderPeople(ctx) {
     const sub = [h('span', {}, p.email + (p.whatsapp ? ` · +${p.whatsapp}` : '')),
       h('span', { class: 'meta' }, icon('send', 'xs'), targetLabel(p, settings.defaultGroupId))];
     return ctx.listItem({
-      lead: h('span', { class: 'avatar' }, initials(p.name)), head, sub: h('span', { class: 'stack-tight' }, sub),
+      lead: ctx.avatar(p), head, sub: h('span', { class: 'stack-tight' }, sub),
       trail: locked ? icon('lock', 'sm') : icon('chevron-right', 'sm'), cls: 'person-row' + (p.active ? '' : ' inactive'),
       label: locked ? `${p.name}, locked: only the owner can edit this row` : `Edit ${p.name}`,
       ...(locked ? {} : { onclick: () => personSheet(ctx, p, settings, reload) }), attrs: { 'data-id': p.id },
@@ -600,6 +600,41 @@ async function renderAudit(ctx) {
   })));
 }
 
+// ---------- profile picture: shrink on the device before upload ----------
+
+const AVATAR_PX = 256;
+const AVATAR_MAX = 60 * 1024;
+const readAsDataUrl = (blob) => new Promise((resolve, reject) => { const r = new FileReader(); r.onload = () => resolve(r.result); r.onerror = () => reject(new Error('Could not read the image')); r.readAsDataURL(blob); });
+async function decodeImage(file) {
+  try { return await createImageBitmap(file, { imageOrientation: 'from-image' }); } catch { /* older browsers: via an <img> */ }
+  const img = new Image();
+  img.src = await readAsDataUrl(file);
+  await img.decode();
+  return img;
+}
+/** Square-crops to 256x256 and compresses (WebP, else JPEG) until it is under 60 KB. Returns a data URL. */
+async function compressAvatar(file) {
+  if (!file || !/^image\//.test(file.type)) throw new Error('Choose an image file');
+  if (file.size > 20 * 1024 * 1024) throw new Error('That image is too large');
+  const src = await decodeImage(file);
+  const w = src.width || src.naturalWidth, hgt = src.height || src.naturalHeight;
+  const side = Math.min(w, hgt);
+  const canvas = document.createElement('canvas');
+  canvas.width = AVATAR_PX; canvas.height = AVATAR_PX;
+  const g = canvas.getContext('2d');
+  g.imageSmoothingQuality = 'high';
+  g.drawImage(src, (w - side) / 2, (hgt - side) / 2, side, side, 0, 0, AVATAR_PX, AVATAR_PX);
+  if (src.close) src.close();
+  for (const [type, qualities] of [['image/webp', [0.82, 0.7, 0.55]], ['image/jpeg', [0.85, 0.72, 0.6, 0.45]]]) {
+    for (const q of qualities) {
+      const blob = await new Promise((resolve) => canvas.toBlob(resolve, type, q));
+      if (!blob || blob.type !== type) break; // this browser cannot encode this type (Safari: WebP)
+      if (blob.size <= AVATAR_MAX) return readAsDataUrl(blob);
+    }
+  }
+  throw new Error('Could not make that picture small enough');
+}
+
 // ---------- My nudges: personal notification settings ----------
 
 /**
@@ -712,12 +747,45 @@ export async function renderNudgeSettingsPage(ctx, mount, personId) {
         onclick: () => { st.quietHours = v ? { ...team.quietHours } : null; draw(); } }, l)));
     const groupBtn = h('button', { type: 'button', class: 'input picker-field', id: 'n-group', disabled: ro, onclick: groupSheet },
       icon('message-circle', 'sm'), h('span', { class: 'pf-text' }, st.notifyGroupId ? (groupName(st.notifyGroupId) || st.notifyGroupId) : 'Choose a group…'), icon('chevron-down', 'sm'));
+    const canPhoto = self || S.me.role === 'superadmin';
+    const photoRow = () => {
+      const fileIn = h('input', { type: 'file', accept: 'image/*', id: 'n-photo-file', class: 'sr-only', 'aria-label': 'Choose a profile picture' });
+      const status = h('span', { class: 'small muted', 'aria-live': 'polite' });
+      fileIn.addEventListener('change', async () => {
+        const file = fileIn.files && fileIn.files[0];
+        if (!file) return;
+        status.textContent = 'Shrinking and uploading…';
+        try {
+          const image = await compressAvatar(file);
+          const r = await api('PUT', '/api/app/avatar', { image, ...(self ? {} : { personId: data.person.id }) });
+          data.person.avatarAt = r.avatarAt;
+          toast('Profile picture updated');
+          draw();
+          ctx.refreshOwners();
+        } catch (e) { status.textContent = ''; toast(e.network ? errText(e) : e.message, { kind: 'error' }); }
+      });
+      const remove = async () => {
+        try {
+          await api('DELETE', '/api/app/avatar' + (self ? '' : `?person=${data.person.id}`));
+          data.person.avatarAt = null; toast('Profile picture removed'); draw(); ctx.refreshOwners();
+        } catch (e) { toast(errText(e), { kind: 'error' }); }
+      };
+      return h('div', { class: 'card card-pad photo-row' }, ctx.avatar(data.person, 'xl'),
+        h('div', { class: 'li-body' }, h('span', { class: 'li-head' }, data.person.name), h('span', { class: 'li-sub' }, data.person.email), status),
+        canPhoto && h('div', { class: 'row' },
+          h('label', { class: 'btn tonal', for: 'n-photo-file' }, icon('user', 'sm'), data.person.avatarAt ? 'Change photo' : 'Add photo'), fileIn,
+          data.person.avatarAt && h('button', { type: 'button', class: 'btn text', id: 'n-photo-remove', onclick: remove }, 'Remove')));
+    };
+    const tidyToggle = h('input', { id: 'n-tidy', class: 'switch', type: 'checkbox', role: 'switch', 'aria-label': 'AI corrects the wording of voice tasks', disabled: ro,
+      onchange: (ev) => { st.voiceTidy = ev.target.checked; draw(); } });
+    tidyToggle.checked = st.voiceTidy !== false;
     const canReset = !ro && (st.leadMinutes !== null || st.repeatMinutes !== null || st.quietHours !== null);
     fill(body,
       h('div', { class: 'row' },
         !self && h('a', { class: 'icon-btn', href: '#/admin/people', 'aria-label': 'Back to people' }, icon('arrow-left')),
         self ? h('p', { class: 'muted' }, 'How and when Pushup Nudge reminds you on WhatsApp. Anything you do not change follows the team defaults.')
           : h('div', { class: 'li-body' }, h('h2', { class: 'title-l' }, `${data.person.name}’s nudges`), h('span', { class: 'muted small' }, data.person.email))),
+      photoRow(),
       ro && h('div', { class: 'callout info' }, icon('lock'), h('span', {}, `View only. Only ${data.person.name} or the owner can change these settings.`)),
       !ro && !self && h('div', { class: 'callout info' }, icon('shield'), h('span', {}, `You are changing ${data.person.name}’s settings as the owner. They can change them too.`)),
       h('div', {}, cardTitle(ctx, 'send', 'Where nudges go'),
@@ -741,6 +809,14 @@ export async function renderNudgeSettingsPage(ctx, mount, personId) {
           qCustom && q.enabled && time('end', 'Ends (IST)', 'sunrise'),
           errors.quietHours && h('p', { class: 'error-text card-pad' }, errors.quietHours))),
       canReset && h('div', { class: 'row' }, h('button', { type: 'button', class: 'btn text', id: 'n-reset', onclick: () => { st.leadMinutes = null; st.repeatMinutes = null; st.quietHours = null; draw(); } }, icon('rotate-ccw'), 'Reset timing to team defaults')),
+      h('div', {}, cardTitle(ctx, 'mic', 'Voice tasks'),
+        h('div', { class: 'card' },
+          h('label', { class: 'setting', for: 'n-tidy' }, h('span', { class: 'icon-chip' }, icon('sparkles', 'sm')),
+            h('span', { class: 'li-body' }, h('span', { class: 'li-head' }, 'AI corrects the wording'),
+              h('span', { class: 'li-sub' }, st.voiceTidy !== false
+                ? 'When a task is added by voice, AI fixes spelling and grammar and keeps the title short. Hinglish stays Hinglish.'
+                : 'Off: voice tasks keep the exact words that were said.')),
+            tidyToggle))),
       data.person.active && h('div', {}, cardTitle(ctx, 'flask-conical', 'Test'),
         h('div', { class: 'card card-pad stack' },
           h('p', { class: 'muted' }, `See the exact WhatsApp message ${self ? 'you' : data.person.name} would get right now (with saved settings), then send it as a test.`),

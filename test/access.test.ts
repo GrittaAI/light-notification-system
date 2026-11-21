@@ -60,7 +60,7 @@ describe('access.ts', () => {
     w.grant(w.bob.id, w.ann.id, 'view');
     w.grant(w.bob.id, w.cy.id, 'edit');
     expect(visibleOwners(w.db, w.actor(w.bob))).toEqual([
-      { id: w.bob.id, name: 'bob', level: 'edit' }, { id: w.ann.id, name: 'ann', level: 'view' }, { id: w.cy.id, name: 'cy', level: 'edit' },
+      { id: w.bob.id, name: 'bob', level: 'edit', avatarAt: null }, { id: w.ann.id, name: 'ann', level: 'view', avatarAt: null }, { id: w.cy.id, name: 'cy', level: 'edit', avatarAt: null },
     ]);
     const all = visibleOwners(w.db, w.actor(w.cy, 'admin'));
     expect(all.map((o) => o.name)).toEqual(['cy', 'adm', 'ann', 'bob']);

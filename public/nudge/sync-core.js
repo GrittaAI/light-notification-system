@@ -359,9 +359,11 @@ export function mergePull(localTasks, pulled, { pendingIds = new Set(), full = f
 }
 
 /** Ids of cached tasks whose owner is no longer visible to this user. */
-export function pruneInvisible(tasks, owners) {
+/** Ids of local tasks to drop: not in a visible list and not shared with me (`assigned`: ids from the server). */
+export function pruneInvisible(tasks, owners, assigned = []) {
   const visible = new Set(owners.map((o) => o.id));
-  return tasks.filter((t) => !visible.has(t.ownerPersonId)).map((t) => t.id);
+  const mine = new Set(assigned);
+  return tasks.filter((t) => !visible.has(t.ownerPersonId) && !mine.has(t.id)).map((t) => t.id);
 }
 
 /** Owner ids in `owners` that were not in `previous`: their tasks have never been pulled and need a full pull. */
@@ -387,8 +389,9 @@ export function toastReplaces(newKind, existingKind) {
 // ---------- local edits (optimistic) ----------
 
 /** A new local task (version 0 = not on the server yet). */
-export function newTask({ id, ownerPersonId, title, dueAt = null, priority = 'medium', notes = '', createdBy = '' }, nowIso) {
+export function newTask({ id, ownerPersonId, title, dueAt = null, priority = 'medium', notes = '', assignees = [], createdBy = '' }, nowIso) {
   return {
+    assignees: [...new Set(assignees)].filter((p) => p !== ownerPersonId),
     id, ownerPersonId, title, notes: String(notes || '').slice(0, 10_000), status: 'todo', priority, dueAt, checklist: [], snoozedUntil: null,
     completedAt: null, lastNotifiedAt: null, createdBy, createdAt: nowIso, updatedAt: nowIso, version: 0, deleted: false,
   };
@@ -398,7 +401,7 @@ export function newTask({ id, ownerPersonId, title, dueAt = null, priority = 'me
 export function putBody(t) {
   return {
     ownerPersonId: t.ownerPersonId, title: t.title, notes: t.notes, status: t.status, priority: t.priority,
-    dueAt: t.dueAt, checklist: t.checklist,
+    dueAt: t.dueAt, checklist: t.checklist, assignees: t.assignees || [],
   };
 }
 

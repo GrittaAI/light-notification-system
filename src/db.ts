@@ -97,6 +97,10 @@ CREATE TABLE IF NOT EXISTS people (
   lead_minutes    INTEGER,                -- personal nudge timing; NULL = the team default (tasks.* settings)
   repeat_minutes  INTEGER,
   quiet_hours     TEXT,                   -- JSON {enabled,start,end}; NULL = the team default
+  voice_tidy      INTEGER NOT NULL DEFAULT 1, -- 1: the AI also corrects the wording of voice tasks
+  avatar          BLOB,                   -- profile picture, compressed on the device (WebP/JPEG, <= 64 KB)
+  avatar_type     TEXT,
+  avatar_at       TEXT,                   -- when it was set; part of the image URL so caches refresh
   created_at      TEXT NOT NULL,
   updated_at      TEXT NOT NULL,
   added_by        TEXT                    -- who created the person; NULL for rows migrated without it
@@ -143,6 +147,19 @@ CREATE TABLE IF NOT EXISTS tasks (
 CREATE INDEX IF NOT EXISTS idx_tasks_owner_status ON tasks (owner_person_id, status);
 CREATE INDEX IF NOT EXISTS idx_tasks_due ON tasks (due_at);
 CREATE INDEX IF NOT EXISTS idx_tasks_updated ON tasks (updated_at);
+
+-- Shared tasks: people on a task besides its owner. Each has their own nudge state, so everyone is nudged
+-- separately (own channel, timing, quiet hours). Re-arming a task clears first_alert_sent_at here too.
+CREATE TABLE IF NOT EXISTS task_assignees (
+  task_id             TEXT NOT NULL,
+  person_id           INTEGER NOT NULL,
+  added_by            TEXT,
+  added_at            TEXT NOT NULL,
+  first_alert_sent_at TEXT,
+  last_notified_at    TEXT,
+  PRIMARY KEY (task_id, person_id)
+);
+CREATE INDEX IF NOT EXISTS idx_task_assignees_person ON task_assignees (person_id);
 
 CREATE TABLE IF NOT EXISTS task_activity (
   id      INTEGER PRIMARY KEY,
@@ -226,6 +243,10 @@ function addMissingColumns(db: DB): void {
     if (!hasColumn(db, 'people', 'lead_minutes')) db.exec(`ALTER TABLE people ADD COLUMN lead_minutes INTEGER`);
     if (!hasColumn(db, 'people', 'repeat_minutes')) db.exec(`ALTER TABLE people ADD COLUMN repeat_minutes INTEGER`);
     if (!hasColumn(db, 'people', 'quiet_hours')) db.exec(`ALTER TABLE people ADD COLUMN quiet_hours TEXT`);
+    if (!hasColumn(db, 'people', 'voice_tidy')) db.exec(`ALTER TABLE people ADD COLUMN voice_tidy INTEGER NOT NULL DEFAULT 1`);
+    if (!hasColumn(db, 'people', 'avatar')) db.exec(`ALTER TABLE people ADD COLUMN avatar BLOB`);
+    if (!hasColumn(db, 'people', 'avatar_type')) db.exec(`ALTER TABLE people ADD COLUMN avatar_type TEXT`);
+    if (!hasColumn(db, 'people', 'avatar_at')) db.exec(`ALTER TABLE people ADD COLUMN avatar_at TEXT`);
     // Which product issued the session: a reminders-console session is never valid in Nudge and vice versa.
     if (!hasColumn(db, 'admin_sessions', 'product')) {
       db.exec(`ALTER TABLE admin_sessions ADD COLUMN product TEXT NOT NULL DEFAULT 'reminders'`);

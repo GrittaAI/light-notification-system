@@ -25,6 +25,10 @@ export interface PersonRow {
   leadMinutes: number | null;
   repeatMinutes: number | null;
   quietHours: QuietHours | null;
+  /** The AI also corrects the wording of this person's voice tasks. */
+  voiceTidy: boolean;
+  /** When the profile picture was set (null: none). The image itself is served by /api/app/avatars/:id. */
+  avatarAt: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -32,7 +36,7 @@ export interface PersonRow {
 export interface PersonDbRow {
   id: number; email: string; name: string; whatsapp: string | null; role: PersonRole; active: number;
   notify_target: NotifyTarget; notify_group_id: string | null; created_at: string; updated_at: string;
-  lead_minutes?: number | null; repeat_minutes?: number | null; quiet_hours?: string | null;
+  lead_minutes?: number | null; repeat_minutes?: number | null; quiet_hours?: string | null; voice_tidy?: number; avatar_at?: string | null;
 }
 
 /** A stored quiet-hours override, or null when unset or unreadable (the team default then applies). */
@@ -48,6 +52,7 @@ export const toPerson = (r: PersonDbRow): PersonRow => ({
   id: r.id, email: r.email, name: r.name, whatsapp: r.whatsapp, role: r.role, active: r.active === 1,
   notifyTarget: r.notify_target, notifyGroupId: r.notify_group_id,
   leadMinutes: r.lead_minutes ?? null, repeatMinutes: r.repeat_minutes ?? null, quietHours: parseQuiet(r.quiet_hours),
+  voiceTidy: r.voice_tidy !== 0, avatarAt: r.avatar_at ?? null,
   createdAt: r.created_at, updatedAt: r.updated_at,
 });
 
@@ -182,6 +187,34 @@ export function updatePerson(db: DB, id: number, input: unknown, opts: PersonWri
   return getPerson(db, id)!;
 }
 
+// ---------- profile pictures ----------
+
+export const AVATAR_MAX_BYTES = 64 * 1024;
+const AVATAR_TYPES = { 'image/webp': (b: Buffer) => b.subarray(0, 4).toString('latin1') === 'RIFF' && b.subarray(8, 12).toString('latin1') === 'WEBP',
+  'image/jpeg': (b: Buffer) => b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff } as const;
+
+/** Stores a profile picture sent as a data URL (already compressed on the device). Checks type, signature and size. */
+export function setAvatar(db: DB, id: number, dataUrl: unknown, nowIsoStr: string): PersonRow {
+  if (!getPerson(db, id)) throw new StoreError('not_found', 'person not found');
+  const m = typeof dataUrl === 'string' ? /^data:(image\/(?:webp|jpeg));base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl) : null;
+  if (!m) throw new StoreError('validation', 'validation failed', { image: 'Use a JPEG or WebP image' });
+  const type = m[1] as keyof typeof AVATAR_TYPES;
+  const bytes = Buffer.from(m[2]!, 'base64');
+  if (bytes.length === 0 || bytes.length > AVATAR_MAX_BYTES) throw new StoreError('validation', 'validation failed', { image: 'The picture is too large' });
+  if (!AVATAR_TYPES[type](bytes)) throw new StoreError('validation', 'validation failed', { image: 'That file is not a valid image' });
+  db.prepare(`UPDATE people SET avatar = ?, avatar_type = ?, avatar_at = ?, updated_at = ? WHERE id = ?`).run(bytes, type, nowIsoStr, nowIsoStr, id);
+  return getPerson(db, id)!;
+}
+
+export function clearAvatar(db: DB, id: number, nowIsoStr: string): void {
+  db.prepare(`UPDATE people SET avatar = NULL, avatar_type = NULL, avatar_at = NULL, updated_at = ? WHERE id = ?`).run(nowIsoStr, id);
+}
+
+export function getAvatar(db: DB, id: number): { bytes: Buffer; type: string } | undefined {
+  const r = db.prepare(`SELECT avatar, avatar_type FROM people WHERE id = ? AND avatar IS NOT NULL`).get(id) as { avatar: Buffer; avatar_type: string } | undefined;
+  return r ? { bytes: r.avatar, type: r.avatar_type } : undefined;
+}
+
 // ---------- personal notification settings ----------
 
 const blankToNull = (v: unknown) => (typeof v === 'string' && v.trim() === '' ? null : v);
@@ -195,10 +228,11 @@ export const notifyPrefsSchema = z.object({
   leadMinutes: minutes(1, 1440).nullable().optional(),
   repeatMinutes: minutes(5, 1440).nullable().optional(),
   quietHours: quietHoursSchema().nullable().optional(),
+  voiceTidy: z.boolean({ error: 'Turn AI wording on or off' }).optional(),
 });
 
 /** The fields only the person themselves (or the superadmin) may change after the person was created. */
-export const NOTIFY_FIELDS = ['whatsapp', 'notifyTarget', 'notifyGroupId', 'leadMinutes', 'repeatMinutes', 'quietHours'] as const;
+export const NOTIFY_FIELDS = ['whatsapp', 'notifyTarget', 'notifyGroupId', 'leadMinutes', 'repeatMinutes', 'quietHours', 'voiceTidy'] as const;
 
 /** Updates a person's own notification settings (where nudges go, WhatsApp number, timing). Validated on every write. */
 export function updateNotifyPrefs(db: DB, id: number, input: unknown): { before: PersonRow; after: PersonRow } {
@@ -214,10 +248,11 @@ export function updateNotifyPrefs(db: DB, id: number, input: unknown): { before:
   const lead = pick('leadMinutes', before.leadMinutes) as number | null;
   const repeat = pick('repeatMinutes', before.repeatMinutes) as number | null;
   const quiet = pick('quietHours', before.quietHours) as QuietHours | null;
+  const tidy = v.voiceTidy ?? before.voiceTidy;
   db.prepare(
-    `UPDATE people SET whatsapp = ?, notify_target = ?, notify_group_id = ?, lead_minutes = ?, repeat_minutes = ?, quiet_hours = ?, updated_at = ?
+    `UPDATE people SET whatsapp = ?, notify_target = ?, notify_group_id = ?, lead_minutes = ?, repeat_minutes = ?, quiet_hours = ?, voice_tidy = ?, updated_at = ?
      WHERE id = ?`,
-  ).run(whatsapp, target, target === 'group' ? groupId : null, lead, repeat, quiet ? JSON.stringify(quiet) : null, nowIso(), id);
+  ).run(whatsapp, target, target === 'group' ? groupId : null, lead, repeat, quiet ? JSON.stringify(quiet) : null, tidy ? 1 : 0, nowIso(), id);
   return { before, after: getPerson(db, id)! };
 }
 

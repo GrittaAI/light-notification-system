@@ -22,7 +22,8 @@ describe('voice parser: English', () => {
     ['Remind me to call Ravi at 5 pm', 'Call Ravi', ist(11, 18, 17)],
     ['remind me to pay rent at 11am', 'Pay rent', ist(11, 19, 11)], // 11 am today has passed -> tomorrow
     ['Create a task to send the invoice tonight', 'Send the invoice', ist(11, 18, 21)],
-    ['Send proposal today', 'Send proposal', ist(11, 18, 18)],
+    ['Send proposal today', 'Send proposal', ist(11, 18, 14, 30)], // today, no time: 30 min from now
+    ['Pay vendor on 18th', 'Pay vendor', ist(11, 18, 14, 30)], // today's date, no time: same rule
     ['Book flights day after tomorrow at 7 pm', 'Book flights', ist(11, 20, 19)],
     ['Team review on Friday at 4 pm', 'Team review', ist(11, 20, 16)],
     ['Team review next Monday', 'Team review', ist(11, 23, 9)],

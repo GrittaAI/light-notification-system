@@ -8,7 +8,7 @@ import type { Env } from '../config.js';
 import type { DB } from '../db.js';
 import type { ApiResult } from '../http/common.js';
 import {
-  createPerson, deactivatePerson, ensureSuperadminPerson, getPerson, listPeople, notifyPrefsSchema, type PersonRow, updateNotifyPrefs, updatePerson,
+  clearAvatar, createPerson, deactivatePerson, ensureSuperadminPerson, getPerson, listPeople, notifyPrefsSchema, type PersonRow, setAvatar, updateNotifyPrefs, updatePerson,
 } from '../people.js';
 import { addAudit, listNudgeAudit, parseOrThrow, StoreError } from '../store.js';
 import { canEdit, canView, visibleOwners } from '../tasks/access.js';
@@ -21,7 +21,8 @@ import type { WhatsApp } from '../whatsapp.js';
 const log = logger.child({ module: 'nudge-api' });
 const TEST_NUDGE_COOLDOWN_MS = 30_000;
 import {
-  applyAction, getTask, listActivity, listTasks, parseTaskInput, publicTask, saveTask, snoozeSchema, type TaskRow, UUID_V4,
+  applyAction, assignedTaskIds, getTask, listActivity, listAssigned, listTasks, parseTaskInput, publicTask, saveTask, snoozeSchema,
+  type TaskRow, UUID_V4,
 } from '../tasks/store.js';
 
 export interface NudgeApiDeps {
@@ -86,7 +87,8 @@ export function createNudgeApi(deps: NudgeApiDeps) {
     recent.push(nowMs);
     voiceHits.set(user.email, recent);
     try {
-      return ok({ ...(await deps.voiceLlm.parse(text, clock())), source: 'ai' });
+      const me = user.personId === null ? undefined : getPerson(db, user.personId);
+      return ok({ ...(await deps.voiceLlm.parse(text, clock(), { tidy: me ? me.voiceTidy : true })), source: 'ai' });
     } catch (err) {
       log.warn('voice parse failed', { err: err instanceof Error ? err.message : String(err) });
       throw new HttpError(502, 'could not understand that automatically');
@@ -96,13 +98,30 @@ export function createNudgeApi(deps: NudgeApiDeps) {
 
   // ----- tasks -----
 
+  // People on a shared task can see and work on that task (not the owner's whole list), if they are active.
+  const onTask = (user: SessionUser, task: TaskRow) => user.personId !== null && task.assignees.includes(user.personId)
+    && getPerson(db, user.personId)?.active === true;
+  const canViewTask = (user: SessionUser, task: TaskRow) => canView(db, user, task.ownerPersonId) || onTask(user, task);
+  const canEditTask = (user: SessionUser, task: TaskRow) => canEdit(db, user, task.ownerPersonId) || onTask(user, task);
+
   /** Loads a task the actor may see (404 otherwise, so existence is not leaked) and, if `edit`, may change (403). */
   function taskFor(user: SessionUser, id: string, edit: boolean, allowDeleted = !edit): TaskRow {
     const task = getTask(db, id);
     if (!task || (task.deletedAt !== null && !allowDeleted)) throw new HttpError(404, 'not found');
-    if (!canView(db, user, task.ownerPersonId)) throw new HttpError(404, 'not found');
-    if (edit && !canEdit(db, user, task.ownerPersonId)) throw new HttpError(403, 'you can only view this list');
+    if (!canViewTask(user, task)) throw new HttpError(404, 'not found');
+    if (edit && !canEditTask(user, task)) throw new HttpError(403, 'you can only view this list');
     return task;
+  }
+
+  /** People added to a task must be active team members (people already on it may stay). */
+  function checkAssignees(input: { assignees?: number[] }, existing: TaskRow | undefined): void {
+    if (!input.assignees) return;
+    const had = new Set(existing ? existing.assignees : []);
+    for (const id of input.assignees) {
+      if (had.has(id)) continue;
+      const p = getPerson(db, id);
+      if (!p || !p.active) throw new StoreError('validation', 'validation failed', { assignees: 'Choose active people from the team' });
+    }
   }
 
   function putTask(user: SessionUser, id: string, body: unknown): ApiResult {
@@ -114,13 +133,16 @@ export function createNudgeApi(deps: NudgeApiDeps) {
       throw new StoreError('validation', 'validation failed', { ownerPersonId: 'is required' });
     }
     if (existing) {
-      if (!canView(db, user, existing.ownerPersonId)) throw new HttpError(404, 'not found');
-      if (!canEdit(db, user, existing.ownerPersonId)) throw new HttpError(403, 'you can only view this list');
+      if (!canViewTask(user, existing)) throw new HttpError(404, 'not found');
+      if (!canEditTask(user, existing)) throw new HttpError(403, 'you can only view this list');
     }
     if (input.ownerPersonId !== undefined && !getPerson(db, newOwner)) {
       throw new StoreError('validation', 'validation failed', { ownerPersonId: 'unknown person' });
     }
-    if (!canEdit(db, user, newOwner)) throw new HttpError(403, 'you cannot edit that list');
+    // moving a task to another list needs edit on that list; someone on a shared task may edit it where it is
+    const moving = !existing || newOwner !== existing.ownerPersonId;
+    if (moving && !canEdit(db, user, newOwner)) throw new HttpError(403, 'you cannot edit that list');
+    checkAssignees(input, existing);
     const r = saveTask(db, id, { ...input, ownerPersonId: newOwner }, user, clock().toISOString());
     if (!r.ok) return ok({ error: 'conflict', task: publicTask(r.conflict) }, 409);
     return ok(publicTask(r.task), existing ? 200 : 201);
@@ -143,7 +165,14 @@ export function createNudgeApi(deps: NudgeApiDeps) {
     } else {
       owners = visibleOwners(db, user).map((o) => o.id);
     }
-    return ok({ serverTime, tasks: listTasks(db, owners, since).map(publicTask) });
+    const tasks = listTasks(db, owners, since);
+    // plus tasks shared with me (all lists pull them; duplicates of visible lists are dropped)
+    if (!ownerRaw && user.personId !== null && getPerson(db, user.personId)?.active) {
+      const seen = new Set(tasks.map((t) => t.id));
+      for (const t of listAssigned(db, user.personId, since)) if (!seen.has(t.id)) tasks.push(t);
+    }
+    const assigned = user.personId === null ? [] : assignedTaskIds(db, user.personId);
+    return ok({ serverTime, tasks: tasks.map(publicTask), assigned });
   }
 
   function taskRoutes(user: SessionUser, method: string, segments: string[], body: unknown): ApiResult | undefined {
@@ -152,6 +181,8 @@ export function createNudgeApi(deps: NudgeApiDeps) {
     if (segments.length === 3 && method === 'PUT') return putTask(user, id, body);
     if (segments.length === 3 && method === 'DELETE') {
       const task = taskFor(user, id, true, true); // deleting twice is fine
+      // a shared task is deleted for everyone: only those who can edit the owner's list may do it
+      if (!canEdit(db, user, task.ownerPersonId)) throw new HttpError(403, 'only the task owner or an admin can delete a shared task');
       return ok(publicTask(applyAction(db, task, 'delete', user.email, clock().toISOString())));
     }
     if (segments.length === 4 && action === 'activity' && method === 'GET') {
@@ -191,11 +222,11 @@ export function createNudgeApi(deps: NudgeApiDeps) {
   function notifyView(user: SessionUser, p: PersonRow): ApiResult {
     const team = getTaskSettings(db);
     return ok({
-      person: { id: p.id, name: p.name, email: p.email, active: p.active },
+      person: { id: p.id, name: p.name, email: p.email, active: p.active, avatarAt: p.avatarAt },
       canEdit: p.id === user.personId || user.role === 'superadmin',
       prefs: {
         whatsapp: p.whatsapp, notifyTarget: p.notifyTarget, notifyGroupId: p.notifyGroupId,
-        leadMinutes: p.leadMinutes, repeatMinutes: p.repeatMinutes, quietHours: p.quietHours,
+        leadMinutes: p.leadMinutes, repeatMinutes: p.repeatMinutes, quietHours: p.quietHours, voiceTidy: p.voiceTidy,
       },
       team: { leadMinutes: team.leadMinutes, repeatMinutes: team.repeatMinutes, quietHours: team.quietHours, mergeAheadMinutes: team.mergeAheadMinutes, defaultGroupId: team.defaultGroupId },
     });
@@ -219,9 +250,32 @@ export function createNudgeApi(deps: NudgeApiDeps) {
     }
     addAudit(db, user.email, 'person_notify_update', {
       id: p.id, email: p.email, notifyTarget: after.notifyTarget, whatsappSet: !!after.whatsapp,
-      leadMinutes: after.leadMinutes, repeatMinutes: after.repeatMinutes, quietHours: after.quietHours,
+      leadMinutes: after.leadMinutes, repeatMinutes: after.repeatMinutes, quietHours: after.quietHours, voiceTidy: after.voiceTidy,
     });
     return notifyView(user, after);
+  }
+
+  /** Profile pictures: your own, or anyone's for the superadmin. */
+  function avatarSubject(user: SessionUser, raw: unknown): PersonRow {
+    const id = raw === undefined || raw === null || raw === '' ? user.personId : parseIntId(String(raw));
+    if (id === null || id === undefined) throw new HttpError(409, 'Create your task list first');
+    const p = getPerson(db, id);
+    if (!p) throw new HttpError(404, 'not found');
+    if (id !== user.personId && user.role !== 'superadmin') throw new HttpError(403, 'you can only change your own picture');
+    return p;
+  }
+  function putAvatar(user: SessionUser, body: unknown): ApiResult {
+    const b = (body ?? {}) as { personId?: unknown; image?: unknown };
+    const p = avatarSubject(user, b.personId);
+    const row = setAvatar(db, p.id, b.image, clock().toISOString());
+    addAudit(db, user.email, 'person_avatar_set', { id: p.id, email: p.email });
+    return ok({ avatarAt: row.avatarAt });
+  }
+  function deleteAvatar(user: SessionUser, query: URLSearchParams): ApiResult {
+    const p = avatarSubject(user, query.get('person'));
+    clearAvatar(db, p.id, clock().toISOString());
+    addAudit(db, user.email, 'person_avatar_remove', { id: p.id, email: p.email });
+    return ok({ avatarAt: null });
   }
 
   /** True when an admin's People edit would change notification fields (those belong to the person and the superadmin). */
@@ -254,7 +308,8 @@ export function createNudgeApi(deps: NudgeApiDeps) {
 
   function previewFor(p: PersonRow) {
     const settings = { ...getTaskSettings(db), ...(deps.appName && { appName: deps.appName }) };
-    const tasks = listTasks(db, [p.id], undefined);
+    const own = listTasks(db, [p.id], undefined);
+    const tasks = [...own, ...listAssigned(db, p.id).filter((t) => !own.some((o) => o.id === t.id))];
     return previewDigest(p, tasks, clock(), settings);
   }
 
@@ -447,6 +502,12 @@ export function createNudgeApi(deps: NudgeApiDeps) {
         else if (sub === 'nudge-preview' && segments[2] === 'send' && method === 'POST' && segments.length === 3) result = await sendPreview(user, body);
         else if (sub === 'voice-parse' && method === 'POST' && segments.length === 2) result = await voiceParse(user, body);
         else if (sub === 'voice-parse' && method === 'GET' && segments.length === 2) result = ok({ ai: !!deps.voiceLlm });
+        else if (sub === 'team' && method === 'GET' && segments.length === 2) {
+          // everyone you can put on a shared task: active team members (names and pictures only)
+          if (user.personId === null && !isAdmin(user)) throw new HttpError(403, 'Create your task list first');
+          result = ok(listPeople(db).filter((p) => p.active).map((p) => ({ id: p.id, name: p.name, avatarAt: p.avatarAt })));
+        } else if (sub === 'avatar' && method === 'PUT' && segments.length === 2) result = putAvatar(user, body);
+        else if (sub === 'avatar' && method === 'DELETE' && segments.length === 2) result = deleteAvatar(user, query);
         else if (sub === 'notify-settings' && method === 'GET' && segments.length === 2) result = notifyView(user, notifySubject(user, query.get('person'), false));
         else if (sub === 'notify-settings' && method === 'PUT' && segments.length === 2) result = putNotify(user, body);
         else if (sub === 'groups' && method === 'GET' && segments.length === 2) {
