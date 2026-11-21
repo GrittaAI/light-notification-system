@@ -734,6 +734,23 @@ function voiceSheet() {
   const stopRec = (abort) => { try { if (rec) (abort ? rec.abort() : rec.stop()); } catch { /* already stopped */ } };
   const cancel = () => { state = 'closed'; stopRec(true); close(); };
 
+  // the AI heard no actual task (only filler, or "I want to schedule a task"): ask again instead of opening a card
+  const askAgain = (text) => {
+    state = 'error';
+    stopRec(true);
+    orb.disabled = false;
+    orb.classList.remove('listening', 'muted');
+    fill(orb, icon('mic'));
+    orb.setAttribute('aria-label', 'Try again');
+    orb.onclick = () => voiceSheet();
+    status.textContent = 'I couldn’t find a task in that. Say what needs doing, like “Call Ravi tomorrow at 10 am”.';
+    live.textContent = `“${text}”`;
+    fill(actions,
+      h('button', { type: 'button', class: 'btn text', onclick: () => cancel() }, 'Cancel'),
+      h('button', { type: 'button', class: 'btn text', id: 'voice-use-words', onclick: () => { const l = parseVoiceTask(text, nowMs()); draft(l, text, 'app'); } }, 'Use my words'),
+      h('button', { type: 'button', class: 'btn', id: 'voice-retry', onclick: () => voiceSheet() }, icon('mic'), 'Try again'));
+  };
+
   const showError = (msg, retry = true) => {
     state = 'error';
     stopRec(true);
@@ -767,6 +784,7 @@ function voiceSheet() {
     try {
       // the AI separates the task from the date words (translated to plain English); the dates are computed here
       const r = await api('POST', '/api/app/voice-parse', { text });
+      if (r.unclear || !r.title) { askAgain(text); return; } // no actual task was said: never invent one
       const fromWhen = r.when ? parseVoiceTask(r.when, nowMs()) : null;
       const fromText = parseVoiceTask(text, nowMs());
       const due = fromWhen && fromWhen.dueIso ? fromWhen : fromText.dueIso && !hasDevanagari(text) ? fromText : null;

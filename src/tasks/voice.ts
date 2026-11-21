@@ -9,10 +9,13 @@ import { logger } from '../logger.js';
 const log = logger.child({ module: 'voice' });
 
 export interface VoiceResult {
-  title: string;
+  /** null when `unclear`. */
+  title: string | null;
   /** The date/time words rewritten in plain English ("day after tomorrow at 3:30 pm"), or null. The app computes the date. */
   when: string | null;
   priority: 'low' | 'medium' | 'high' | 'urgent' | null;
+  /** True when no actual task was said (only filler, or talk about making a task): the app asks again. */
+  unclear: boolean;
 }
 
 export interface VoiceLlm {
@@ -29,7 +32,8 @@ export interface VoiceLlmConfig {
 }
 
 const modelReply = z.object({
-  title: z.string().trim().min(1).max(200),
+  title: z.string().trim().max(200).nullable().optional(),
+  unclear: z.boolean().optional(),
   when: z.string().trim().max(120).nullable().optional(),
   priority: z.enum(['low', 'medium', 'high', 'urgent']).nullable().optional(),
 });
@@ -49,6 +53,7 @@ export function systemPrompt(tidy = true): string {
     'Hindi: kal = tomorrow (ALWAYS tomorrow, never today or tonight), parso = day after tomorrow, aaj = today, subah = morning (am), dopahar = afternoon (pm), shaam = evening (pm), raat = night (pm), baje = o\'clock, saade 3 = 3:30, sava 3 = 3:15, paune 3 = 2:45, 13 tarikh = on 13th, somvar/mangalvar/budhvar/guruvar/shukravar/shanivar/ravivar = monday..sunday.',
     'Always write am or pm with a time: from the words (shaam/evening/raat/night/dopahar = pm, subah/morning = am), else from context.',
     'when is null if no date or time is said. Never invent one.',
+    'If the speaker never says WHAT the task is (only greetings or filler like "hello", "uh", "you know", or talk about making a task such as "I want to schedule a task"), do not invent a title: reply {"title": null, "when": null, "priority": null, "unclear": true}.',
     'priority only when the speaker says it: urgent/asap/bahut zaruri = urgent, important/zaruri = high, low priority/no rush = low; otherwise null.',
     'Examples:',
     '"parso dopahar saade 3 baje bank jana hai" -> {"title":"Bank jana hai","when":"day after tomorrow at 3:30 pm","priority":null}',
@@ -69,10 +74,15 @@ export function extractJson(content: string): unknown {
 }
 
 /** Validates the model's JSON. */
+/** A "title" that only says a task should exist ("Schedule a task", "Create a reminder"): no actual task was said. */
+const GENERIC_TITLE = /^(?:(?:i want to |i need to |please )?(?:schedule|create|add|make|set(?: up)?|new)\s+)?(?:a |an |the |one |my )?(?:new )?(?:task|reminder|event|to-?do|meeting|thing|something)s?$/i;
+
 export function toResult(raw: unknown): VoiceResult {
   const v = modelReply.parse(raw);
   const when = v.when && v.when.trim() && !/^(null|none|n\/a)$/i.test(v.when.trim()) ? v.when.trim() : null;
-  return { title: v.title.charAt(0).toUpperCase() + v.title.slice(1), when, priority: v.priority ?? null };
+  const title = (v.title ?? '').replace(/[.!?]+$/, '').trim();
+  if (v.unclear === true || !title || GENERIC_TITLE.test(title)) return { title: null, when, priority: v.priority ?? null, unclear: true };
+  return { title: title.charAt(0).toUpperCase() + title.slice(1), when, priority: v.priority ?? null, unclear: false };
 }
 
 export function createVoiceLlm(cfg: VoiceLlmConfig): VoiceLlm {
@@ -104,7 +114,7 @@ export function createVoiceLlm(cfg: VoiceLlmConfig): VoiceLlm {
       const content = body.choices?.[0]?.message?.content;
       if (typeof content !== 'string' || !content.trim()) throw new Error('empty model reply (is it a reasoning model with thinking on?)');
       const result = toResult(extractJson(content));
-      log.info('voice task parsed by model', { ms: Date.now() - started, chars: text.length, hasWhen: result.when !== null });
+      log.info('voice task parsed by model', { ms: Date.now() - started, chars: text.length, hasWhen: result.when !== null, unclear: result.unclear });
       return result;
     },
   };

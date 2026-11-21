@@ -9,12 +9,22 @@ const NOW = new Date('2026-11-18T08:30:00.000Z'); // Wed 18 Nov 2026, 2:00 PM IS
 describe('voice model reply', () => {
   it('keeps title, plain-English when and priority; null-ish when becomes null', () => {
     expect(toResult({ title: 'bank jana hai', when: 'day after tomorrow at 3:30 pm', priority: null }))
-      .toEqual({ title: 'Bank jana hai', when: 'day after tomorrow at 3:30 pm', priority: null });
+      .toEqual({ title: 'Bank jana hai', when: 'day after tomorrow at 3:30 pm', priority: null, unclear: false });
     expect(toResult({ title: 'X', when: 'null' }).when).toBeNull();
-    expect(toResult({ title: 'X' })).toEqual({ title: 'X', when: null, priority: null });
-    expect(() => toResult({ title: '' })).toThrow();
+    expect(toResult({ title: 'X' })).toEqual({ title: 'X', when: null, priority: null, unclear: false });
     expect(() => toResult({ title: 'X', priority: 'max' })).toThrow();
   });
+  it('no actual task said: unclear, never an invented title', () => {
+    expect(toResult({ title: null, when: null, priority: null, unclear: true })).toEqual({ title: null, when: null, priority: null, unclear: true });
+    expect(toResult({ title: '' }).unclear).toBe(true);
+    for (const generic of ['Schedule a task', 'schedule a task.', 'Create a reminder', 'Add task', 'A new task', 'Set up a meeting', 'Something']) {
+      expect(toResult({ title: generic }).unclear).toBe(true);
+    }
+    expect(toResult({ title: 'Schedule a call with Ravi' }).unclear).toBe(false);
+    expect(toResult({ title: 'Task list cleanup for Q4' }).unclear).toBe(false);
+    expect(systemPrompt(true)).toContain('"unclear": true');
+  });
+
   it('finds JSON wrapped in prose or code fences', () => {
     expect(extractJson('Sure!\n```json\n{"title":"A","when":null}\n```')).toEqual({ title: 'A', when: null });
     expect(() => extractJson('no idea')).toThrow();
@@ -40,7 +50,7 @@ describe('createVoiceLlm (OpenAI-compatible, fake fetch)', () => {
     }) as unknown as typeof fetch;
     const llm = createVoiceLlm({ baseUrl: 'https://llm.example/v1/', model: 'test-model', apiKey: 'k-123', fetch: fakeFetch });
     const r = await llm.parse('parso dopahar 2 baje bank jana zaruri', NOW);
-    expect(r).toEqual({ title: 'Bank jana', when: 'day after tomorrow at 2 pm', priority: 'high' });
+    expect(r).toEqual({ title: 'Bank jana', when: 'day after tomorrow at 2 pm', priority: 'high', unclear: false });
     expect(calls[0]!.url).toBe('https://llm.example/v1/chat/completions');
     expect((calls[0]!.init.headers as Record<string, string>).Authorization).toBe('Bearer k-123');
     const sent = JSON.parse(String(calls[0]!.init.body));
