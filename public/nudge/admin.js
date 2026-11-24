@@ -599,7 +599,41 @@ const AUDIT = {
   task_settings_update: ['bell-ring', 'Changed team notification settings'],
   person_delete: ['trash-2', 'Deleted a person permanently'], person_notify_update: ['bell', 'Changed personal nudge settings'],
   person_avatar_set: ['user', 'Changed a profile picture'], person_avatar_remove: ['x', 'Removed a profile picture'],
+  mcp_connect: ['layers', 'Connected an AI app'], mcp_disconnect: ['x', 'Disconnected an AI app'],
 };
+
+/** Connected AI apps (Claude, ChatGPT through the MCP connector): the address to add, and Disconnect per app. */
+function connectionsBlock(ctx) {
+  const { h, icon, api, toast } = ctx;
+  const box = h('div', { class: 'card card-pad stack', id: 'n-connections' });
+  const url = `${location.origin}/mcp`;
+  const copy = h('button', { type: 'button', class: 'btn tonal', id: 'n-mcp-copy', onclick: async () => {
+    try { await navigator.clipboard.writeText(url); toast('Address copied'); } catch { toast('Copy it from the box above'); }
+  } }, icon('copy', 'sm'), 'Copy address');
+  const list = h('div', { class: 'stack' });
+  const load = async () => {
+    let rows;
+    try { rows = await api('GET', '/api/app/connections'); } catch (e) { fill(list, h('p', { class: 'small muted' }, e.network ? 'Connect to the internet to see your apps.' : e.message)); return; }
+    const now = Date.now();
+    fill(list, rows.length ? rows.map((r) => h('div', { class: 'row conn-row' },
+      h('span', { class: 'icon-chip' }, icon('layers', 'sm')),
+      h('span', { class: 'li-body' }, h('span', { class: 'li-head' }, r.app),
+        h('span', { class: 'li-sub' }, `Connected ${fmtDateTime(Date.parse(r.connectedAt), now)}${r.lastUsedAt ? ` · last used ${fmtRelative(Date.parse(r.lastUsedAt), now)}` : ''}`)),
+      h('button', { type: 'button', class: 'btn text', onclick: async (ev) => {
+        ev.target.disabled = true;
+        try { await api('DELETE', `/api/app/connections/${r.id}`); toast(`${r.app} disconnected`); } catch (e) { toast(e.message, { kind: 'error' }); }
+        load();
+      } }, 'Disconnect')))
+      : h('p', { class: 'small muted' }, 'No AI apps connected yet.'));
+  };
+  fill(box,
+    h('p', { class: 'muted' }, 'Manage your tasks from Claude or ChatGPT: add a custom connector with this address, then sign in with your Pushup Nudge account. The app acts as you, with your access.'),
+    h('input', { class: 'input', id: 'n-mcp-url', type: 'text', readonly: true, value: url, 'aria-label': 'Connector address', onfocus: (ev) => ev.target.select() }),
+    h('div', { class: 'row' }, copy),
+    list);
+  load();
+  return box;
+}
 
 async function renderAudit(ctx) {
   const { h, clear, icon, api, body } = ctx;
@@ -692,6 +726,7 @@ export async function renderNudgeSettingsPage(ctx, mount, personId) {
   }
   const self = data.person.id === S.me.personId;
   const ro = !data.canEdit;
+  const connections = self ? connectionsBlock(ctx) : null;
   const team = data.team;
   const st = { ...data.prefs, whatsapp: data.prefs.whatsapp || '', notifyGroupId: data.prefs.notifyGroupId || null };
   let saved = JSON.stringify(st);
@@ -842,6 +877,7 @@ export async function renderNudgeSettingsPage(ctx, mount, personId) {
                 ? 'When a task is added by voice, AI fixes spelling and grammar and keeps the title short. Hinglish stays Hinglish.'
                 : 'Off: voice tasks keep the exact words that were said.')),
             tidyToggle))),
+      connections && h('div', {}, cardTitle(ctx, 'layers', 'Connected AI apps'), connections),
       data.person.active && h('div', {}, cardTitle(ctx, 'flask-conical', 'Test'),
         h('div', { class: 'card card-pad stack' },
           h('p', { class: 'muted' }, `See the exact WhatsApp message ${self ? 'you' : data.person.name} would get right now (with saved settings), then send it as a test.`),

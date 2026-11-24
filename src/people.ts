@@ -284,6 +284,7 @@ export function deletePersonPermanently(db: DB, id: number, nowIsoStr: string, o
     db.prepare(`DELETE FROM task_digests WHERE owner_person_id = ?`).run(id);
     db.prepare(`DELETE FROM admin_sessions WHERE email = ?`).run(p.email);
     db.prepare(`DELETE FROM login_codes WHERE email = ?`).run(p.email);
+    db.prepare(`DELETE FROM oauth_grants WHERE email = ?`).run(p.email); // connected AI apps
     db.prepare(`DELETE FROM people WHERE id = ?`).run(id);
     return { person: p, tasksDeleted: owned.length };
   })();

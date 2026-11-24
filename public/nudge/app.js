@@ -1909,7 +1909,34 @@ function trackKeyboard() {
 }
 
 // ---------- boot ----------
+/**
+ * Connecting an AI app (MCP connector): the consent page at /oauth/authorize sends a person who is not signed in
+ * here with ?next=/oauth/authorize?...; once the server confirms the session, they go straight back to it.
+ * Only that path is accepted, so this cannot be used to send people elsewhere.
+ */
+function pendingNext() {
+  let next = null;
+  try {
+    const q = new URLSearchParams(location.search).get('next');
+    if (q !== null) {
+      if (q.startsWith('/oauth/authorize?')) sessionStorage.setItem('nudge.next', q);
+      history.replaceState(null, '', '/' + location.hash);
+    }
+    next = sessionStorage.getItem('nudge.next');
+  } catch { /* storage unavailable */ }
+  return next && next.startsWith('/oauth/authorize?') ? next : null;
+}
+async function continueToNext(next) {
+  try { await api('GET', '/api/me'); } catch { return false; } // not signed in (or offline): sign in first
+  try { sessionStorage.removeItem('nudge.next'); } catch { /* storage unavailable */ }
+  location.replace(next);
+  return true;
+}
+
 async function boot() {
+  const next = pendingNext();
+  if (next && (await continueToNext(next))) return;
+  if (next) { await spriteReady; renderSignIn(); hideSplash(); return; }
   splashProgress(25);
   await spriteReady;
   splashProgress(40);

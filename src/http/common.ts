@@ -147,6 +147,8 @@ export interface ShellOptions {
   files: StaticFiles;
   publicDir: string;
   handleApi(req: http.IncomingMessage, res: http.ServerResponse, url: URL): Promise<void>;
+  /** Extra routes outside /api (Nudge's MCP connector); resolves true when it handled the request. */
+  handleOther?(req: http.IncomingMessage, res: http.ServerResponse, url: URL): Promise<boolean>;
 }
 
 /** Turns any error into a response; never throws. */
@@ -182,7 +184,9 @@ export function createServerShell(opts: ShellOptions): http.Server {
       const run =
         url.pathname === '/api' || url.pathname.startsWith('/api/')
           ? opts.handleApi(req, res, url)
-          : serveStatic(req, res, opts.files, opts.publicDir, url.pathname);
+          : opts.handleOther
+            ? opts.handleOther(req, res, url).then((done) => (done ? undefined : serveStatic(req, res, opts.files, opts.publicDir, url.pathname)))
+            : serveStatic(req, res, opts.files, opts.publicDir, url.pathname);
       run.catch((err: unknown) => fail(req, res, err));
     } catch (err) {
       fail(req, res, err);

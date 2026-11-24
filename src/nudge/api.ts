@@ -17,6 +17,7 @@ import type { VoiceLlm } from '../tasks/voice.js';
 import { getTaskSettings, setTaskSettings } from '../tasks/settings.js';
 import { logger } from '../logger.js';
 import type { WhatsApp } from '../whatsapp.js';
+import { disconnect, listConnections } from '../mcp/oauth.js';
 
 const log = logger.child({ module: 'nudge-api' });
 const TEST_NUDGE_COOLDOWN_MS = 30_000;
@@ -191,6 +192,7 @@ export function createNudgeApi(deps: NudgeApiDeps) {
     const [, , id, action] = segments;
     if (!id) return undefined;
     if (segments.length === 3 && method === 'PUT') return putTask(user, id, body);
+    if (segments.length === 3 && method === 'GET') return ok(publicTask(taskFor(user, id, false)));
     if (segments.length === 3 && method === 'DELETE') {
       const task = taskFor(user, id, true, true); // deleting twice is fine
       // a shared task is deleted for everyone: only those who can edit the owner's list may do it
@@ -544,6 +546,13 @@ export function createNudgeApi(deps: NudgeApiDeps) {
             log.warn('listing WhatsApp groups failed', { err: err instanceof Error ? err.message : String(err) });
             throw wahaFail('could not list WhatsApp groups', err);
           }
+        } else if (sub === 'connections' && method === 'GET' && segments.length === 2) result = ok(listConnections(db, user.email, clock()));
+        else if (sub === 'connections' && method === 'DELETE' && segments.length === 3) {
+          // AI apps (Claude, ChatGPT) the person connected through the MCP connector; each person manages their own
+          const gone = disconnect(db, user.email, parseIntId(segments[2]));
+          if (!gone) throw new HttpError(404, 'not found');
+          addAudit(db, user.email, 'mcp_disconnect', { app: gone.app });
+          result = ok({ ok: true });
         } else if (sub === 'tasks' && method === 'GET' && segments.length === 2) result = getTasks(user, query);
         else if (sub === 'tasks') result = taskRoutes(user, method, segments, body);
         break;

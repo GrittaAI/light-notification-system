@@ -14,6 +14,7 @@ import {
   apiSegments, checkCsrf, createServerShell, listenServer, NUDGE_CSP, readJsonBody, sendResult, type StaticFiles,
 } from '../http/common.js';
 import { createNudgeApi, type NudgeApiDeps } from './api.js';
+import { createMcpRoutes } from '../mcp/http.js';
 
 /** public/nudge relative to the project root (works from src/nudge and from dist/nudge). */
 export const DEFAULT_NUDGE_PUBLIC_DIR = fileURLToPath(new URL('../../public/nudge/', import.meta.url));
@@ -66,7 +67,7 @@ function withServiceWorker(publicDir: string): StaticFiles {
 }
 
 export interface NudgeServerDeps extends NudgeApiDeps, Pick<AuthDeps, 'verifyIdToken' | 'mailer' | 'appName'> {
-  env: NudgeApiDeps['env'] & AuthDeps['env'];
+  env: NudgeApiDeps['env'] & AuthDeps['env'] & { TASKS_PUBLIC_URL?: string };
   publicDir?: string;
 }
 
@@ -74,6 +75,13 @@ export function createNudgeServer(deps: NudgeServerDeps): http.Server {
   const auth = createAuth({ ...deps, product: 'tasks' });
   const api = createNudgeApi(deps);
   const authDeps = { db: deps.db, env: deps.env, emailCode: !!deps.mailer };
+  // The MCP connector (Claude, ChatGPT) needs the public address: it is the OAuth issuer and the token audience.
+  const mcp = deps.env.TASKS_PUBLIC_URL
+    ? createMcpRoutes({
+      db: deps.db, publicUrl: deps.env.TASKS_PUBLIC_URL, superadminEmail: deps.env.SUPERADMIN_EMAIL, auth, api,
+      appName: deps.appName ?? 'Pushup Nudge', ...(deps.now && { now: deps.now }),
+    })
+    : undefined;
 
   return createServerShell({
     name: 'nudge-server',
@@ -81,6 +89,7 @@ export function createNudgeServer(deps: NudgeServerDeps): http.Server {
     csp: NUDGE_CSP,
     files: withServiceWorker(deps.publicDir ?? DEFAULT_NUDGE_PUBLIC_DIR),
     publicDir: deps.publicDir ?? DEFAULT_NUDGE_PUBLIC_DIR,
+    ...(mcp && { handleOther: mcp }),
     async handleApi(req, res, url) {
       checkCsrf(req);
       const segments = apiSegments(url);

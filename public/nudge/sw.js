@@ -51,6 +51,8 @@ self.addEventListener('fetch', (event) => {
   }
   if (url.pathname === '/api' || url.pathname.startsWith('/api/')) return; // API responses are never cached
   const isNav = req.mode === 'navigate';
+  // the app uses #routes, so its only page is "/": other pages (the AI-app consent page at /oauth/...) come from the server
+  if (isNav && url.pathname !== '/' && url.pathname !== '/index.html') return;
   const path = isNav ? '/' : url.pathname;
   if (!SHELL.includes(path)) return;
   event.respondWith((async () => {

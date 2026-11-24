@@ -115,6 +115,43 @@ CREATE TABLE IF NOT EXISTS login_codes (
   expires_at TEXT NOT NULL
 );
 
+-- MCP connector (Claude, ChatGPT): OAuth clients registered by dynamic client registration (public clients, PKCE).
+CREATE TABLE IF NOT EXISTS oauth_clients (
+  client_id     TEXT PRIMARY KEY,
+  client_name   TEXT NOT NULL,
+  redirect_uris TEXT NOT NULL,          -- JSON array
+  created_at    TEXT NOT NULL
+);
+-- Authorization codes: single use, 5 minutes, only the sha256 is stored.
+CREATE TABLE IF NOT EXISTS oauth_codes (
+  code_hash      TEXT PRIMARY KEY,
+  client_id      TEXT NOT NULL,
+  email          TEXT NOT NULL,
+  redirect_uri   TEXT NOT NULL,
+  code_challenge TEXT NOT NULL,
+  resource       TEXT NOT NULL,
+  scope          TEXT NOT NULL,
+  created_at     TEXT NOT NULL,
+  expires_at     TEXT NOT NULL
+);
+-- One row per connection (a person allowed a client). Tokens are stored as sha256 only; the refresh token
+-- is replaced on every use (prev_refresh_hash catches reuse of an old one, which revokes the connection).
+CREATE TABLE IF NOT EXISTS oauth_grants (
+  id                 INTEGER PRIMARY KEY,
+  client_id          TEXT NOT NULL,
+  email              TEXT NOT NULL,
+  scope              TEXT NOT NULL,
+  resource           TEXT NOT NULL,
+  access_hash        TEXT UNIQUE,
+  access_expires_at  TEXT,
+  refresh_hash       TEXT UNIQUE,
+  prev_refresh_hash  TEXT,
+  refresh_expires_at TEXT NOT NULL,
+  created_at         TEXT NOT NULL,
+  last_used_at       TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_oauth_grants_email ON oauth_grants (email);
+
 CREATE TABLE IF NOT EXISTS access_grants (
   id                 INTEGER PRIMARY KEY,
   grantee_person_id  INTEGER NOT NULL REFERENCES people(id),

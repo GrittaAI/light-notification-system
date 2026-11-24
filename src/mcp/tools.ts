@@ -1,0 +1,363 @@
+// MCP tools for Pushup Nudge (used from Claude, ChatGPT and other MCP clients through the connector).
+// Every tool calls the same Nudge API code as the app, as the signed-in person, so access rules (lists, grants,
+// shared and private tasks, superadmin-only settings) and the WhatsApp nudge engine behave exactly as in the app.
+
+import { McpServer } from '@modelcontextprotocol/server';
+import { z } from 'zod';
+import { HttpError, type SessionUser } from '../admin/auth.js';
+import { StoreError } from '../store-errors.js';
+import type { createNudgeApi } from '../nudge/api.js';
+
+type Api = ReturnType<typeof createNudgeApi>;
+
+interface Person { id: number; name: string }
+interface Owner extends Person { level: 'view' | 'edit' }
+interface Task {
+  id: string; ownerPersonId: number; title: string; notes: string; status: 'todo' | 'in_progress' | 'done'; priority: string;
+  dueAt: string | null; checklist: { id: string; text: string; done: boolean }[]; snoozedUntil: string | null; completedAt: string | null;
+  assignees: number[]; private: boolean; version: number; deleted: boolean; createdAt: string; updatedAt: string;
+}
+
+/** A tool-level failure: shown to the model as an error result (isError), never a protocol error. */
+class ToolFail extends Error {}
+
+const IST = new Intl.DateTimeFormat('en-IN', { timeZone: 'Asia/Kolkata', weekday: 'short', day: 'numeric', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit', hour12: true });
+export const fmtIst = (iso: string | null) => (iso ? `${IST.format(new Date(iso)).replace(/[  ]/g, ' ')} IST` : null);
+
+/**
+ * A due time from the model: ISO 8601. Without a UTC offset it is read as India time (IST, +05:30);
+ * a date alone means 9:00 AM IST that day. Returns UTC ISO.
+ */
+export function parseDue(raw: string): string {
+  const s = raw.trim();
+  let v = s;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) v = `${s}T09:00:00+05:30`;
+  else if (/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(s)) v = `${s.replace(' ', 'T')}+05:30`;
+  const ms = Date.parse(v);
+  if (!/^\d{4}-\d{2}-\d{2}/.test(s) || Number.isNaN(ms)) {
+    throw new ToolFail(`Could not read the due time "${raw}". Use ISO 8601, e.g. 2026-11-25T17:30 (India time) or 2026-11-25T12:00:00Z.`);
+  }
+  return new Date(ms).toISOString();
+}
+
+const PRIORITY = z.enum(['low', 'medium', 'high', 'urgent']);
+const ok = (data: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(data, null, 1) }] });
+const err = (message: string) => ({ content: [{ type: 'text' as const, text: message }], isError: true });
+
+export function createNudgeMcpServer(api: Api, user: SessionUser, opts: { appName: string; publicUrl: string; now: () => Date }): McpServer {
+  const server = new McpServer({ name: 'pushup-nudge', title: opts.appName, version: '1.0.0' }, {
+    instructions: `${opts.appName} is the team's task list with WhatsApp nudges. Tools act as ${user.name} (${user.email}, ${user.role}) with exactly their access. `
+      + 'Times are India time (IST, UTC+05:30): pass due times as ISO 8601 (without an offset they are read as IST) and show them to the user in IST. '
+      + 'A task with a due time gets WhatsApp nudges automatically before it is due. Use list_people to find people for sharing or for another person\'s list.',
+  });
+
+  // ----- calling the Nudge API as this person -----
+  async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
+    const url = new URL(path, 'http://x');
+    const segments = url.pathname.split('/').slice(2).filter(Boolean).map(decodeURIComponent);
+    try {
+      return (await api(user, method, segments, url.searchParams, body)).body as T;
+    } catch (e) {
+      if (e instanceof HttpError || e instanceof StoreError) {
+        const fields = e.fields ? ` (${Object.entries(e.fields).map(([k, v]) => `${k}: ${v}`).join('; ')})` : '';
+        const msg = e instanceof HttpError && e.status === 404 ? 'Not found, or you do not have access to it.' : e.message;
+        throw new ToolFail(msg + fields);
+      }
+      throw e;
+    }
+  }
+  const run = <A>(fn: (a: A) => Promise<unknown>) => async (a: A) => {
+    try { return ok(await fn(a)); } catch (e) { if (e instanceof ToolFail) return err(e.message); throw e; }
+  };
+
+  let peopleCache: { team: Person[]; owners: Owner[] } | null = null;
+  async function people() {
+    if (!peopleCache) {
+      const [team, owners] = await Promise.all([
+        call<Person[]>('GET', '/api/app/team').catch(() => [] as Person[]),
+        call<Owner[]>('GET', '/api/app/owners'),
+      ]);
+      peopleCache = { team, owners };
+    }
+    return peopleCache;
+  }
+  const nameOf = (id: number, p: { team: Person[]; owners: Owner[] }) =>
+    (id === user.personId ? `${user.name} (you)` : (p.owners.find((o) => o.id === id) ?? p.team.find((t) => t.id === id))?.name ?? `person #${id}`);
+
+  /** A person from "me", an id, or a name (exact, else a unique partial match). */
+  async function resolvePerson(ref: string | number, among: 'team' | 'lists'): Promise<Person> {
+    const p = await people();
+    const pool: Person[] = among === 'lists' ? p.owners : [...p.team, ...p.owners.filter((o) => !p.team.some((t) => t.id === o.id))];
+    const s = String(ref).trim();
+    if (/^(me|my|myself|mine)$/i.test(s)) {
+      if (user.personId === null) throw new ToolFail('You have no task list of your own yet.');
+      return { id: user.personId, name: user.name };
+    }
+    if (/^\d+$/.test(s)) {
+      const hit = pool.find((x) => x.id === Number(s));
+      if (hit) return hit;
+      throw new ToolFail(`No ${among === 'lists' ? 'list you can access' : 'team member'} with id ${s}.`);
+    }
+    const lc = s.toLowerCase();
+    const exact = pool.filter((x) => x.name.toLowerCase() === lc);
+    if (exact.length === 1) return exact[0]!;
+    const part = exact.length ? exact : pool.filter((x) => x.name.toLowerCase().includes(lc));
+    if (part.length === 1) return part[0]!;
+    if (part.length > 1) throw new ToolFail(`"${s}" matches several people: ${part.map((x) => `${x.name} (id ${x.id})`).join(', ')}. Use the id.`);
+    throw new ToolFail(`No ${among === 'lists' ? 'list you can access' : 'active team member'} matches "${s}". Use list_people.`);
+  }
+
+  async function view(t: Task, full = false) {
+    const p = await people();
+    return {
+      id: t.id, title: t.title, status: t.status, priority: t.priority,
+      due: fmtIst(t.dueAt), dueAt: t.dueAt,
+      ...(t.snoozedUntil && Date.parse(t.snoozedUntil) > opts.now().getTime() && { snoozedUntil: fmtIst(t.snoozedUntil) }),
+      ...(t.completedAt && { completed: fmtIst(t.completedAt) }),
+      list: nameOf(t.ownerPersonId, p),
+      ...(t.assignees.length && { sharedWith: t.assignees.map((id) => nameOf(id, p)) }),
+      ...(t.private && { private: true }),
+      ...(t.deleted && { deleted: true }),
+      ...(full ? { notes: t.notes, checklist: t.checklist.map((c) => ({ text: c.text, done: c.done })), created: fmtIst(t.createdAt), updated: fmtIst(t.updatedAt) }
+        : { ...(t.notes && { notes: t.notes.length > 200 ? `${t.notes.slice(0, 200)}…` : t.notes }), ...(t.checklist.length && { checklist: `${t.checklist.filter((c) => c.done).length}/${t.checklist.length} done` }) }),
+      link: `${opts.publicUrl}/#/t/${t.id}`,
+    };
+  }
+
+  const getTask = (id: string) => call<Task>('GET', `/api/app/tasks/${encodeURIComponent(id)}`);
+  const peopleIds = async (refs: (string | number)[]) => Promise.all(refs.map(async (r) => (await resolvePerson(r, 'team')).id));
+  const checklistFrom = (items: (string | { text: string; done?: boolean })[], old: Task['checklist'] = []) =>
+    items.map((it, i) => {
+      const text = typeof it === 'string' ? it : it.text;
+      const done = typeof it === 'string' ? (old.find((o) => o.text === text)?.done ?? false) : !!it.done;
+      return { id: old.find((o) => o.text === text)?.id ?? `${Date.now().toString(36)}-${i}-${Math.random().toString(36).slice(2, 8)}`, text, done };
+    });
+
+  // ----- tools -----
+
+  server.registerTool('whoami', {
+    title: 'Who am I',
+    description: 'The signed-in person, their role, the current time in India (IST) and the task lists they can see.',
+    annotations: { readOnlyHint: true },
+  }, run(async () => {
+    const p = await people();
+    return {
+      name: user.name, email: user.email, role: user.role, now: fmtIst(opts.now().toISOString()), nowUtc: opts.now().toISOString(),
+      lists: p.owners.map((o) => ({ id: o.id, name: nameOf(o.id, p), access: o.level })),
+    };
+  }));
+
+  server.registerTool('list_people', {
+    title: 'List people',
+    description: 'Active team members (for sharing a task) and the task lists you can see, with your access level (view or edit).',
+    annotations: { readOnlyHint: true },
+  }, run(async () => {
+    const p = await people();
+    return { team: p.team.map((t) => ({ id: t.id, name: nameOf(t.id, p) })), lists: p.owners.map((o) => ({ id: o.id, name: nameOf(o.id, p), access: o.level })) };
+  }));
+
+  server.registerTool('list_tasks', {
+    title: 'List tasks',
+    description: 'Find tasks. By default: open tasks in every list you can see, soonest due first. Filter by list (a person: "me", a name or an id), status, text, or due range (ISO 8601; IST when no offset).',
+    inputSchema: z.object({
+      list: z.union([z.string(), z.number()]).optional().describe('Whose list: "me", a person\'s name, or their id. Omit for all lists you can see.'),
+      status: z.enum(['open', 'todo', 'in_progress', 'done', 'all']).optional().describe('open (default) = to do + in progress'),
+      search: z.string().max(200).optional().describe('Text to look for in the title, notes and checklist'),
+      due_from: z.string().optional().describe('Only tasks due at or after this time'),
+      due_to: z.string().optional().describe('Only tasks due at or before this time'),
+      overdue_only: z.boolean().optional(),
+      limit: z.number().int().min(1).max(200).optional().describe('Default 50'),
+    }),
+    annotations: { readOnlyHint: true },
+  }, run(async (a) => {
+    const all = (await call<{ tasks: Task[] }>('GET', '/api/app/tasks')).tasks.filter((t) => !t.deleted);
+    const owner = a.list !== undefined ? (await resolvePerson(a.list, 'team')).id : null;
+    const status = a.status ?? 'open';
+    const from = a.due_from ? parseDue(a.due_from) : null;
+    const to = a.due_to ? parseDue(a.due_to) : null;
+    const q = a.search?.trim().toLowerCase();
+    const nowIso = opts.now().toISOString();
+    const hits = all.filter((t) => (owner === null || t.ownerPersonId === owner || t.assignees.includes(owner))
+      && (status === 'all' || (status === 'open' ? t.status !== 'done' : t.status === status))
+      && (!from || (t.dueAt !== null && t.dueAt >= from)) && (!to || (t.dueAt !== null && t.dueAt <= to))
+      && (!a.overdue_only || (t.dueAt !== null && t.dueAt < nowIso && t.status !== 'done'))
+      && (!q || [t.title, t.notes, ...t.checklist.map((c) => c.text)].join('\n').toLowerCase().includes(q)))
+      .sort((x, y) => (x.dueAt ?? '9999').localeCompare(y.dueAt ?? '9999') || x.createdAt.localeCompare(y.createdAt));
+    const limit = a.limit ?? 50;
+    return { now: fmtIst(nowIso), total: hits.length, shown: Math.min(limit, hits.length), tasks: await Promise.all(hits.slice(0, limit).map((t) => view(t))) };
+  }));
+
+  server.registerTool('get_task', {
+    title: 'Get a task',
+    description: 'One task with its notes, checklist, people and recent activity.',
+    inputSchema: z.object({ task_id: z.string().describe('The task id (from list_tasks)') }),
+    annotations: { readOnlyHint: true },
+  }, run(async (a) => {
+    const t = await getTask(a.task_id);
+    const activity = await call<{ at: string; actor: string; action: string }[]>('GET', `/api/app/tasks/${encodeURIComponent(a.task_id)}/activity`);
+    return { ...(await view(t, true)), activity: activity.slice(0, 15).map((x) => ({ at: fmtIst(x.at), by: x.actor, action: x.action })) };
+  }));
+
+  server.registerTool('create_task', {
+    title: 'Create a task',
+    description: 'Adds a task. With a due time it is nudged on WhatsApp before it is due (each person on it gets their own nudge). '
+      + 'Goes in your own list unless `list` names another list you can edit.',
+    inputSchema: z.object({
+      title: z.string().min(1).max(200),
+      notes: z.string().max(10_000).optional(),
+      due: z.string().optional().describe('ISO 8601, e.g. 2026-11-25T17:30 (read as IST) or with an offset. A date alone = 9:00 AM IST.'),
+      priority: PRIORITY.optional().describe('Default medium'),
+      list: z.union([z.string(), z.number()]).optional().describe('Whose list: "me" (default), a name or an id'),
+      share_with: z.array(z.union([z.string(), z.number()])).max(20).optional().describe('Team members to put on the task (names or ids)'),
+      private: z.boolean().optional().describe('Only the owner, people on it and the superadmin can see it; nudges hide the title. Only for your own list.'),
+      checklist: z.array(z.string().min(1).max(300)).max(100).optional().describe('Checklist steps'),
+    }),
+  }, run(async (a) => {
+    const owner = a.list !== undefined ? (await resolvePerson(a.list, 'lists')).id : user.personId;
+    if (owner === null) throw new ToolFail('You have no task list of your own; pass `list` to add it to someone\'s list.');
+    const body = {
+      ownerPersonId: owner, title: a.title, notes: a.notes ?? '', priority: a.priority ?? 'medium',
+      dueAt: a.due ? parseDue(a.due) : null,
+      ...(a.share_with && { assignees: await peopleIds(a.share_with) }),
+      ...(a.private !== undefined && { private: a.private }),
+      ...(a.checklist && { checklist: checklistFrom(a.checklist) }),
+    };
+    const t = await call<Task>('PUT', `/api/app/tasks/${crypto.randomUUID()}`, body);
+    const past = t.dueAt && Date.parse(t.dueAt) < opts.now().getTime();
+    return { created: await view(t, true), ...(past && { warning: 'The due time is in the past, so it shows as overdue.' }) };
+  }));
+
+  server.registerTool('update_task', {
+    title: 'Update a task',
+    description: 'Changes a task: only the fields you pass change. Use complete_task / snooze_task for those actions. '
+      + '`checklist` replaces the whole checklist; `share_with` replaces the people on it.',
+    inputSchema: z.object({
+      task_id: z.string(),
+      title: z.string().min(1).max(200).optional(),
+      notes: z.string().max(10_000).optional(),
+      due: z.string().nullable().optional().describe('ISO 8601 (IST when no offset), or null to remove the due time (no nudges)'),
+      priority: PRIORITY.optional(),
+      status: z.enum(['todo', 'in_progress', 'done']).optional(),
+      list: z.union([z.string(), z.number()]).optional().describe('Move to another list you can edit'),
+      share_with: z.array(z.union([z.string(), z.number()])).max(20).optional(),
+      private: z.boolean().optional(),
+      checklist: z.array(z.union([z.string().min(1).max(300), z.object({ text: z.string().min(1).max(300), done: z.boolean().optional() })])).max(100).optional(),
+    }),
+  }, run(async (a) => {
+    for (let attempt = 0; ; attempt++) {
+      const t = await getTask(a.task_id);
+      if (t.deleted) throw new ToolFail('This task is deleted. Use restore_task first.');
+      if (a.status === 'done' && t.status !== 'done') await call('POST', `/api/app/tasks/${t.id}/done`, {});
+      const reopen = a.status && a.status !== 'done' && t.status === 'done';
+      if (reopen) await call('POST', `/api/app/tasks/${t.id}/reopen`, {});
+      const base = (a.status === 'done' && t.status !== 'done') || reopen ? await getTask(a.task_id) : t;
+      const body = {
+        ownerPersonId: a.list !== undefined ? (await resolvePerson(a.list, 'lists')).id : base.ownerPersonId,
+        title: a.title ?? base.title, notes: a.notes ?? base.notes, priority: a.priority ?? base.priority,
+        dueAt: a.due === undefined ? base.dueAt : a.due === null ? null : parseDue(a.due),
+        status: a.status === 'in_progress' || a.status === 'todo' ? a.status : base.status,
+        checklist: a.checklist ? checklistFrom(a.checklist, base.checklist) : base.checklist,
+        assignees: a.share_with ? await peopleIds(a.share_with) : base.assignees,
+        private: a.private ?? base.private,
+        baseVersion: base.version,
+      };
+      const res = await call<Task & { error?: string }>('PUT', `/api/app/tasks/${t.id}`, body);
+      if (res.error === 'conflict') { if (attempt < 2) continue; throw new ToolFail('The task kept changing at the same time; try again.'); }
+      return { updated: await view(res, true) };
+    }
+  }));
+
+  const action = (name: string, title: string, description: string, path: string, extra: Record<string, unknown> = {}) =>
+    server.registerTool(name, { title, description, inputSchema: z.object({ task_id: z.string() }), annotations: { idempotentHint: true, ...extra } },
+      run(async (a: { task_id: string }) => ({ task: await view(await call<Task>('POST', `/api/app/tasks/${encodeURIComponent(a.task_id)}/${path}`, {}), true) })));
+  action('complete_task', 'Mark done', 'Marks a task done (for everyone on it). Its nudges stop.', 'done');
+  action('reopen_task', 'Reopen', 'Reopens a done task; it is nudged again if it has a due time.', 'reopen');
+  action('unsnooze_task', 'Cancel snooze', 'Cancels a snooze so the task is nudged again.', 'unsnooze');
+
+  server.registerTool('snooze_task', {
+    title: 'Snooze',
+    description: 'Pauses a task\'s nudges for 15 minutes to 7 days. Pass minutes, or until (ISO 8601, IST when no offset).',
+    inputSchema: z.object({ task_id: z.string(), minutes: z.number().int().min(15).max(10_080).optional(), until: z.string().optional() }),
+    annotations: { idempotentHint: true },
+  }, run(async (a) => {
+    let minutes = a.minutes;
+    if (a.until) minutes = Math.ceil((Date.parse(parseDue(a.until)) - opts.now().getTime()) / 60_000);
+    if (minutes === undefined) throw new ToolFail('Pass minutes or until.');
+    if (minutes < 15 || minutes > 10_080) throw new ToolFail('A snooze must be between 15 minutes and 7 days.');
+    return { task: await view(await call<Task>('POST', `/api/app/tasks/${encodeURIComponent(a.task_id)}/snooze`, { minutes }), true) };
+  }));
+
+  server.registerTool('delete_task', {
+    title: 'Delete a task',
+    description: 'Deletes a task for everyone on it (it can be restored with restore_task). Needs edit access to the owner\'s list.',
+    inputSchema: z.object({ task_id: z.string() }),
+    annotations: { destructiveHint: true, idempotentHint: true },
+  }, run(async (a) => {
+    const t = await call<Task>('DELETE', `/api/app/tasks/${encodeURIComponent(a.task_id)}`);
+    return { deleted: { id: t.id, title: t.title }, note: 'Restore it with restore_task if this was a mistake.' };
+  }));
+
+  server.registerTool('restore_task', {
+    title: 'Restore a deleted task',
+    description: 'Brings back a deleted task.',
+    inputSchema: z.object({ task_id: z.string() }),
+    annotations: { idempotentHint: true },
+  }, run(async (a) => {
+    const t = await getTask(a.task_id);
+    if (!t.deleted) return { task: await view(t, true), note: 'It was not deleted.' };
+    const res = await call<Task>('PUT', `/api/app/tasks/${t.id}`, {
+      ownerPersonId: t.ownerPersonId, title: t.title, notes: t.notes, priority: t.priority, dueAt: t.dueAt, status: t.status,
+      checklist: t.checklist, assignees: t.assignees, private: t.private, baseVersion: t.version, deleted: false,
+    });
+    return { restored: await view(res, true) };
+  }));
+
+  // ----- the WhatsApp nudge engine -----
+
+  server.registerTool('get_nudge_settings', {
+    title: 'My nudge settings',
+    description: 'Where your WhatsApp nudges go and their timing (lead time before due, repeat interval, quiet hours); null = the team default.',
+    annotations: { readOnlyHint: true },
+  }, run(async () => call('GET', '/api/app/notify-settings')));
+
+  server.registerTool('update_nudge_settings', {
+    title: 'Change my nudge settings',
+    description: 'Changes your own nudge settings. Only the fields you pass change; null resets timing to the team default. '
+      + 'notify_target: default (the team group), group (your own group; set notify_group_id from list_whatsapp_groups) or dm (a direct WhatsApp message; needs whatsapp).',
+    inputSchema: z.object({
+      whatsapp: z.string().max(20).nullable().optional().describe('Your WhatsApp number with country code, digits only, e.g. 919812345678'),
+      notify_target: z.enum(['default', 'group', 'dm']).optional(),
+      notify_group_id: z.string().nullable().optional().describe('e.g. 120363000000000000@g.us'),
+      lead_minutes: z.number().int().min(1).max(1440).nullable().optional().describe('First nudge this many minutes before due'),
+      repeat_minutes: z.number().int().min(5).max(1440).nullable().optional().describe('Repeat while still pending'),
+      quiet_hours: z.object({ enabled: z.boolean(), start: z.string().regex(/^\d{2}:\d{2}$/), end: z.string().regex(/^\d{2}:\d{2}$/) }).nullable().optional()
+        .describe('IST, HH:MM 24-hour; may cross midnight'),
+    }),
+  }, run(async (a) => call('PUT', '/api/app/notify-settings', {
+    ...(a.whatsapp !== undefined && { whatsapp: a.whatsapp }),
+    ...(a.notify_target !== undefined && { notifyTarget: a.notify_target }),
+    ...(a.notify_group_id !== undefined && { notifyGroupId: a.notify_group_id }),
+    ...(a.lead_minutes !== undefined && { leadMinutes: a.lead_minutes }),
+    ...(a.repeat_minutes !== undefined && { repeatMinutes: a.repeat_minutes }),
+    ...(a.quiet_hours !== undefined && { quietHours: a.quiet_hours }),
+  })));
+
+  server.registerTool('list_whatsapp_groups', {
+    title: 'WhatsApp groups',
+    description: 'WhatsApp groups your nudges can go to (for notify_target = group).',
+    annotations: { readOnlyHint: true },
+  }, run(async () => call('GET', '/api/app/groups')));
+
+  server.registerTool('preview_next_nudge', {
+    title: 'Preview my next nudge',
+    description: 'The WhatsApp message your pending tasks would produce right now, and where it would go. Sends nothing.',
+    annotations: { readOnlyHint: true },
+  }, run(async () => call('GET', '/api/app/nudge-preview')));
+
+  server.registerTool('send_test_nudge', {
+    title: 'Send a test nudge',
+    description: 'Sends that preview to WhatsApp now, marked as a test (does not change any task). Ask the user before sending.',
+  }, run(async () => call('POST', '/api/app/nudge-preview/send', {})));
+
+  return server;
+}

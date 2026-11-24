@@ -634,3 +634,5 @@ button.setting, label.setting { width: 100%; text-align: left; cursor: pointer; 
 label.private-row { cursor: pointer; }
 label.private-row:has(.switch:disabled) { cursor: default; }
 .sheet-body > label.setting { padding: 8px 0; min-height: 56px; }
+.conn-row { align-items: center; gap: 12px; }
+.conn-row .li-body { flex: 1; min-width: 0; }
