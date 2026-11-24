@@ -256,6 +256,39 @@ export function updateNotifyPrefs(db: DB, id: number, input: unknown): { before:
   return { before, after: getPerson(db, id)! };
 }
 
+/**
+ * Permanent delete (superadmin only, checked by the caller): only a DEACTIVATED person, never the superadmin's row.
+ * Removes the person, the tasks they own (with their history and shares), their place on other people's shared tasks
+ * (those tasks get a new version so every phone updates), access grants to or from them, nudge state, sessions and
+ * pending sign-in codes. One transaction. The audit log keeps the record. Returns what was removed.
+ */
+export function deletePersonPermanently(db: DB, id: number, nowIsoStr: string, opts: PersonWriteOpts = {}): { person: PersonRow; tasksDeleted: number } {
+  const p = getPerson(db, id);
+  if (!p) throw new StoreError('not_found', 'person not found');
+  if (isSuper(p.email, opts.superadminEmail)) throw new StoreError('validation', 'the superadmin cannot be deleted', { email: 'is the superadmin' });
+  if (p.active) throw new StoreError('validation', 'deactivate this person before deleting them', { active: 'deactivate first' });
+  return db.transaction(() => {
+    const owned = (db.prepare(`SELECT id FROM tasks WHERE owner_person_id = ?`).all(id) as { id: string }[]).map((r) => r.id);
+    for (const taskId of owned) {
+      db.prepare(`DELETE FROM task_activity WHERE task_id = ?`).run(taskId);
+      db.prepare(`DELETE FROM task_assignees WHERE task_id = ?`).run(taskId);
+    }
+    db.prepare(`DELETE FROM tasks WHERE owner_person_id = ?`).run(id);
+    // shared tasks they were on: take them off and bump the task so other phones drop them from the People list
+    const sharedOn = (db.prepare(`SELECT task_id FROM task_assignees WHERE person_id = ?`).all(id) as { task_id: string }[]).map((r) => r.task_id);
+    db.prepare(`DELETE FROM task_assignees WHERE person_id = ?`).run(id);
+    const bump = db.prepare(`UPDATE tasks SET version = version + 1, updated_at = ? WHERE id = ?`);
+    for (const taskId of sharedOn) bump.run(nowIsoStr, taskId);
+    db.prepare(`DELETE FROM access_grants WHERE grantee_person_id = ? OR owner_person_id = ?`).run(id, id);
+    db.prepare(`DELETE FROM task_nudge_state WHERE owner_person_id = ?`).run(id);
+    db.prepare(`DELETE FROM task_digests WHERE owner_person_id = ?`).run(id);
+    db.prepare(`DELETE FROM admin_sessions WHERE email = ?`).run(p.email);
+    db.prepare(`DELETE FROM login_codes WHERE email = ?`).run(p.email);
+    db.prepare(`DELETE FROM people WHERE id = ?`).run(id);
+    return { person: p, tasksDeleted: owned.length };
+  })();
+}
+
 /** Soft delete: the person and their tasks stay, but they can no longer sign in or be nudged. */
 export function deactivatePerson(db: DB, id: number, opts: PersonWriteOpts = {}): PersonRow {
   const current = getPerson(db, id);

@@ -281,6 +281,25 @@ function personSheet(ctx, person, settings, onDone) {
     if (cancel) cancel.focus();
   };
 
+  const confirmDelete = () => {
+    const n = person.taskCount || 0;
+    fill(content,
+      ...ctx.sheetHead(`Delete ${person.name} permanently?`,
+        `This removes ${person.name}, ${n === 0 ? 'their account' : `their ${n} task${n > 1 ? 's' : ''} and task history`}, and takes them off any shared tasks. It cannot be undone.`),
+      h('div', { class: 'callout danger' }, icon('alert-triangle'), h('span', {}, 'If you only want to stop them signing in, keep them deactivated instead.')),
+      h('div', { class: 'sheet-actions' },
+        h('button', { type: 'button', class: 'btn text', id: 'delete-cancel', onclick: draw }, 'Cancel'),
+        h('button', { type: 'button', class: 'btn danger', id: 'delete-confirm', onclick: async (ev) => {
+          ev.currentTarget.disabled = true;
+          try {
+            const r = await api('DELETE', `/api/people/${person.id}/permanent`);
+            close(); toast(`${person.name} deleted${r.tasksDeleted ? `, with ${r.tasksDeleted} task${r.tasksDeleted > 1 ? 's' : ''}` : ''}`); await onDone();
+          } catch (e) { toast(errText(e), { kind: 'error' }); draw(); }
+        } }, icon('trash-2'), 'Delete permanently')));
+    const c = content.querySelector('#delete-cancel');
+    if (c) c.focus();
+  };
+
   const testNudge = async (btn) => {
     btn.disabled = true;
     try {
@@ -342,7 +361,11 @@ function personSheet(ctx, person, settings, onDone) {
           ? h('button', { type: 'button', class: 'list-item clickable danger', id: 'deactivate', disabled: adminRow, onclick: () => confirmToggle(false) },
             h('span', { class: 'li-lead' }, icon('x')), h('span', { class: 'li-body' }, h('span', { class: 'li-head' }, adminRow ? 'Deactivate (only the owner can for admins)' : 'Deactivate')))
           : h('button', { type: 'button', class: 'list-item clickable', id: 'reactivate', disabled: adminRow, onclick: () => confirmToggle(true) },
-            h('span', { class: 'li-lead' }, icon('rotate-ccw')), h('span', { class: 'li-body' }, h('span', { class: 'li-head' }, adminRow ? 'Reactivate (only the owner can for admins)' : 'Reactivate'))))));
+            h('span', { class: 'li-lead' }, icon('rotate-ccw')), h('span', { class: 'li-body' }, h('span', { class: 'li-head' }, adminRow ? 'Reactivate (only the owner can for admins)' : 'Reactivate')))),
+        // permanent delete: the owner (superadmin) only, and only once the person is deactivated
+        !ownerRow && !person.active && actorSuper && h('button', { type: 'button', class: 'list-item two clickable danger', id: 'delete-person', onclick: confirmDelete },
+          h('span', { class: 'li-lead' }, icon('trash-2')),
+          h('span', { class: 'li-body' }, h('span', { class: 'li-head' }, 'Delete permanently'), h('span', { class: 'li-sub' }, 'Removes them and their tasks for good')))));
   };
 
   async function save() {
@@ -573,7 +596,9 @@ const AUDIT = {
   person_self_create: ['user', 'Created own task list'], person_self_repair: ['refresh-cw', 'Repaired own task list'],
   person_test_nudge: ['send', 'Sent a setup test'], person_test_digest: ['flask-conical', 'Sent a test nudge'],
   access_grant_set: ['eye', 'Set access to a list'], access_grant_remove: ['trash-2', 'Removed access to a list'],
-  task_settings_update: ['bell-ring', 'Changed notification settings'],
+  task_settings_update: ['bell-ring', 'Changed team notification settings'],
+  person_delete: ['trash-2', 'Deleted a person permanently'], person_notify_update: ['bell', 'Changed personal nudge settings'],
+  person_avatar_set: ['user', 'Changed a profile picture'], person_avatar_remove: ['x', 'Removed a profile picture'],
 };
 
 async function renderAudit(ctx) {

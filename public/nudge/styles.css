@@ -631,3 +631,6 @@ button.setting, label.setting { width: 100%; text-align: left; cursor: pointer; 
 .li-lead .avatar-stack { width: 40px; }
 .li-lead .avatar-stack .avatar { width: 26px; height: 26px; font-size: 10px; }
 .li-lead .avatar-stack .avatar + .avatar { margin-left: -12px; }
+label.private-row { cursor: pointer; }
+label.private-row:has(.switch:disabled) { cursor: default; }
+.sheet-body > label.setting { padding: 8px 0; min-height: 56px; }

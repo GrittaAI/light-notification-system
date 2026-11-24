@@ -29,13 +29,15 @@ export interface TaskRow {
   deletedAt: string | null;
   /** People on the task besides the owner (shared task). */
   assignees: number[];
+  /** Only the owner, people on the task and the superadmin see it; nudges hide the title. */
+  private: boolean;
 }
 
 export interface TaskDbRow {
   id: string; owner_person_id: number; title: string; notes: string; status: TaskStatus; priority: TaskPriority;
   due_at: string | null; checklist_json: string; snoozed_until: string | null; completed_at: string | null;
   first_alert_sent_at: string | null; last_notified_at: string | null; created_by: string; created_at: string;
-  updated_at: string; version: number; deleted_at: string | null;
+  updated_at: string; version: number; deleted_at: string | null; private: number;
 }
 
 export function toTask(r: TaskDbRow): TaskRow {
@@ -45,7 +47,7 @@ export function toTask(r: TaskDbRow): TaskRow {
     id: r.id, ownerPersonId: r.owner_person_id, title: r.title, notes: r.notes, status: r.status, priority: r.priority,
     dueAt: r.due_at, checklist, snoozedUntil: r.snoozed_until, completedAt: r.completed_at,
     firstAlertSentAt: r.first_alert_sent_at, lastNotifiedAt: r.last_notified_at, createdBy: r.created_by,
-    createdAt: r.created_at, updatedAt: r.updated_at, version: r.version, deletedAt: r.deleted_at, assignees: [],
+    createdAt: r.created_at, updatedAt: r.updated_at, version: r.version, deletedAt: r.deleted_at, assignees: [], private: r.private === 1,
   };
 }
 
@@ -100,6 +102,8 @@ export const taskInputSchema = z.object({
   checklist: checklistSchema.optional(),
   /** People on the task besides the owner (replaces the list). */
   assignees: z.array(z.number().int().positive(), { error: 'Choose people from the team' }).max(20, 'Add at most 20 people').optional(),
+  /** Private: only the owner, people on the task and the superadmin see it. */
+  private: z.boolean({ error: 'Turn private on or off' }).optional(),
   baseVersion: z.number().int().min(1).optional(),
   /** Only `false` is accepted: it undeletes a soft-deleted task. Use DELETE to delete. */
   deleted: z.literal(false, { error: 'Use the delete action to delete a task' }).optional(),
@@ -153,11 +157,11 @@ export function listActivity(db: DB, taskId: string, limit = 200) {
 // ---------- the single place that decides state transitions and re-arming ----------
 
 type Mutable = Pick<TaskRow,
-  'ownerPersonId' | 'title' | 'notes' | 'status' | 'priority' | 'dueAt' | 'checklist' | 'snoozedUntil' | 'completedAt' | 'firstAlertSentAt' | 'deletedAt'>;
+  'ownerPersonId' | 'title' | 'notes' | 'status' | 'priority' | 'dueAt' | 'checklist' | 'snoozedUntil' | 'completedAt' | 'firstAlertSentAt' | 'deletedAt' | 'private'>;
 
-const FIELDS: (keyof Mutable)[] = ['ownerPersonId', 'title', 'notes', 'status', 'priority', 'dueAt', 'checklist', 'snoozedUntil', 'completedAt', 'deletedAt'];
+const FIELDS: (keyof Mutable)[] = ['ownerPersonId', 'title', 'notes', 'status', 'priority', 'dueAt', 'checklist', 'snoozedUntil', 'completedAt', 'deletedAt', 'private'];
 /** Fields whose before/after values are small enough to keep in the activity details. */
-const SHOWN = new Set<keyof Mutable>(['ownerPersonId', 'status', 'priority', 'dueAt', 'snoozedUntil', 'deletedAt']);
+const SHOWN = new Set<keyof Mutable>(['ownerPersonId', 'status', 'priority', 'dueAt', 'snoozedUntil', 'deletedAt', 'private']);
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
@@ -169,7 +173,7 @@ const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
 export function transition(prev: Mutable | null, patch: Partial<Mutable>, nowIso: string): { next: Mutable; changed: string[]; rearmed: boolean } {
   const base: Mutable = prev ?? {
     ownerPersonId: 0, title: '', notes: '', status: 'todo', priority: 'medium', dueAt: null, checklist: [],
-    snoozedUntil: null, completedAt: null, firstAlertSentAt: null, deletedAt: null,
+    snoozedUntil: null, completedAt: null, firstAlertSentAt: null, deletedAt: null, private: false,
   };
   const next: Mutable = { ...base, ...patch };
   let rearm = prev === null;
@@ -211,17 +215,17 @@ function persist(db: DB, id: string, prev: TaskRow | null, next: Mutable, change
     if (!prev) {
       db.prepare(
         `INSERT INTO tasks (id, owner_person_id, title, notes, status, priority, due_at, checklist_json, snoozed_until, completed_at,
-           first_alert_sent_at, last_notified_at, created_by, created_at, updated_at, version, deleted_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 1, ?)`,
+           first_alert_sent_at, last_notified_at, created_by, created_at, updated_at, version, deleted_at, private)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 1, ?, ?)`,
       ).run(id, next.ownerPersonId, next.title, next.notes, next.status, next.priority, next.dueAt, JSON.stringify(next.checklist),
-        next.snoozedUntil, next.completedAt, next.firstAlertSentAt, actor, nowIso, nowIso, next.deletedAt);
+        next.snoozedUntil, next.completedAt, next.firstAlertSentAt, actor, nowIso, nowIso, next.deletedAt, next.private ? 1 : 0);
     } else {
       const info = db.prepare(
         `UPDATE tasks SET owner_person_id = ?, title = ?, notes = ?, status = ?, priority = ?, due_at = ?, checklist_json = ?,
-           snoozed_until = ?, completed_at = ?, first_alert_sent_at = ?, deleted_at = ?, updated_at = ?, version = version + 1
+           snoozed_until = ?, completed_at = ?, first_alert_sent_at = ?, deleted_at = ?, private = ?, updated_at = ?, version = version + 1
          WHERE id = ? AND version = ?`,
       ).run(next.ownerPersonId, next.title, next.notes, next.status, next.priority, next.dueAt, JSON.stringify(next.checklist),
-        next.snoozedUntil, next.completedAt, next.firstAlertSentAt, next.deletedAt, nowIso, id, prev.version);
+        next.snoozedUntil, next.completedAt, next.firstAlertSentAt, next.deletedAt, next.private ? 1 : 0, nowIso, id, prev.version);
       if (info.changes !== 1) throw new Error('task changed concurrently');
     }
     if (assignees) {
@@ -257,6 +261,7 @@ export function saveTask(db: DB, id: string, input: TaskInput, actor: { email: s
     ...(input.priority !== undefined && { priority: input.priority }),
     ...(input.dueAt !== undefined && { dueAt: input.dueAt }),
     ...(input.checklist !== undefined && { checklist: input.checklist }),
+    ...(input.private !== undefined && { private: input.private }),
     ...(input.deleted === false && { deletedAt: null }),
   };
   const owner = input.ownerPersonId ?? prev?.ownerPersonId ?? actor.personId;

@@ -78,15 +78,18 @@ function dueLine(dueIso: string, now: Date): string {
  * WhatsApp text, kept minimal for the internal team: bold header, then one bold title + italic due line per task.
  * No links (so no preview card) and no closing hint. `who` is "@number" in a group, empty in a DM.
  */
+/** A private task's title never goes to WhatsApp (not even a DM): the person opens the app to see it. */
+const shownTitle = (t: TaskRow) => (t.private ? '🔒 Private task' : oneLine(t.title));
+
 function buildMessage(tasks: TaskRow[], now: Date, who: string): string {
   const tag = who ? ` ${who}` : '';
   if (tasks.length === 1) {
     const t = tasks[0]!;
-    return [`*Reminder: task ${relativeDue(t.dueAt!, now)}*${tag}`, '', `*${oneLine(t.title)}*`, `_${dueLine(t.dueAt!, now)}_`].join('\n');
+    return [`*Reminder: task ${relativeDue(t.dueAt!, now)}*${tag}`, '', `*${shownTitle(t)}*`, `_${dueLine(t.dueAt!, now)}_`].join('\n');
   }
   const lines = [`*Reminder: ${tasks.length} pending tasks*${tag}`];
   tasks.slice(0, MAX_LISTED).forEach((t, i) => {
-    lines.push('', `*${i + 1}. ${oneLine(t.title)}*`, `_${dueLine(t.dueAt!, now)}_`);
+    lines.push('', `*${i + 1}. ${shownTitle(t)}*`, `_${dueLine(t.dueAt!, now)}_`);
   });
   if (tasks.length > MAX_LISTED) lines.push('', `+ ${tasks.length - MAX_LISTED} more`);
   return lines.join('\n');

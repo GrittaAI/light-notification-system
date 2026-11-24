@@ -8,7 +8,7 @@ import type { Env } from '../config.js';
 import type { DB } from '../db.js';
 import type { ApiResult } from '../http/common.js';
 import {
-  clearAvatar, createPerson, deactivatePerson, ensureSuperadminPerson, getPerson, listPeople, notifyPrefsSchema, type PersonRow, setAvatar, updateNotifyPrefs, updatePerson,
+  clearAvatar, createPerson, deactivatePerson, deletePersonPermanently, ensureSuperadminPerson, getPerson, listPeople, notifyPrefsSchema, type PersonRow, setAvatar, updateNotifyPrefs, updatePerson,
 } from '../people.js';
 import { addAudit, listNudgeAudit, parseOrThrow, StoreError } from '../store.js';
 import { canEdit, canView, visibleOwners } from '../tasks/access.js';
@@ -101,8 +101,11 @@ export function createNudgeApi(deps: NudgeApiDeps) {
   // People on a shared task can see and work on that task (not the owner's whole list), if they are active.
   const onTask = (user: SessionUser, task: TaskRow) => user.personId !== null && task.assignees.includes(user.personId)
     && getPerson(db, user.personId)?.active === true;
-  const canViewTask = (user: SessionUser, task: TaskRow) => canView(db, user, task.ownerPersonId) || onTask(user, task);
-  const canEditTask = (user: SessionUser, task: TaskRow) => canEdit(db, user, task.ownerPersonId) || onTask(user, task);
+  // A private task is seen only by its owner, the people on it and the superadmin (not admins or grant holders).
+  const privateOk = (user: SessionUser, task: TaskRow) => !task.private || user.role === 'superadmin'
+    || (user.personId !== null && user.personId === task.ownerPersonId) || onTask(user, task);
+  const canViewTask = (user: SessionUser, task: TaskRow) => privateOk(user, task) && (canView(db, user, task.ownerPersonId) || onTask(user, task));
+  const canEditTask = (user: SessionUser, task: TaskRow) => privateOk(user, task) && (canEdit(db, user, task.ownerPersonId) || onTask(user, task));
 
   /** Loads a task the actor may see (404 otherwise, so existence is not leaked) and, if `edit`, may change (403). */
   function taskFor(user: SessionUser, id: string, edit: boolean, allowDeleted = !edit): TaskRow {
@@ -143,6 +146,11 @@ export function createNudgeApi(deps: NudgeApiDeps) {
     const moving = !existing || newOwner !== existing.ownerPersonId;
     if (moving && !canEdit(db, user, newOwner)) throw new HttpError(403, 'you cannot edit that list');
     checkAssignees(input, existing);
+    // only the owner (of the list it is in now) or the superadmin turns private on or off
+    if (input.private !== undefined && input.private !== (existing?.private ?? false)
+      && user.role !== 'superadmin' && user.personId !== (existing?.ownerPersonId ?? newOwner)) {
+      throw new HttpError(403, 'only the task owner can make a task private or public');
+    }
     const r = saveTask(db, id, { ...input, ownerPersonId: newOwner }, user, clock().toISOString());
     if (!r.ok) return ok({ error: 'conflict', task: publicTask(r.conflict) }, 409);
     return ok(publicTask(r.task), existing ? 200 : 201);
@@ -172,7 +180,11 @@ export function createNudgeApi(deps: NudgeApiDeps) {
       for (const t of listAssigned(db, user.personId, since)) if (!seen.has(t.id)) tasks.push(t);
     }
     const assigned = user.personId === null ? [] : assignedTaskIds(db, user.personId);
-    return ok({ serverTime, tasks: tasks.map(publicTask), assigned });
+    // Private tasks of others: a full pull leaves them out; a delta pull sends only {id, deleted: true} so a device
+    // that cached the task before it was made private drops it (no title or other details are sent).
+    // (the lists above are already ones this user may see; only the private rule is left to check)
+    const out = tasks.flatMap((t) => (privateOk(user, t) ? [publicTask(t)] : since ? [{ id: t.id, deleted: true }] : []));
+    return ok({ serverTime, tasks: out, assigned });
   }
 
   function taskRoutes(user: SessionUser, method: string, segments: string[], body: unknown): ApiResult | undefined {
@@ -372,7 +384,20 @@ export function createNudgeApi(deps: NudgeApiDeps) {
     const sup = deps.env.SUPERADMIN_EMAIL;
     const isSuperActor = user.role === 'superadmin';
     // isSuperadmin lets the UI mark the owner's row (locked for admins) without knowing SUPERADMIN_EMAIL
-    if (segments.length === 1 && method === 'GET') return ok(listPeople(db).map((p) => ({ ...p, isSuperadmin: isSuperEmail(p.email) })));
+    if (segments.length === 1 && method === 'GET') {
+      // taskCount: tasks each person owns (shown before a permanent delete)
+      const counts = new Map((db.prepare(`SELECT owner_person_id, COUNT(*) AS n FROM tasks WHERE deleted_at IS NULL GROUP BY owner_person_id`).all() as
+        { owner_person_id: number; n: number }[]).map((r) => [r.owner_person_id, r.n]));
+      return ok(listPeople(db).map((p) => ({ ...p, isSuperadmin: isSuperEmail(p.email), taskCount: counts.get(p.id) ?? 0 })));
+    }
+    if (segments.length === 3 && segments[2] === 'permanent' && method === 'DELETE') {
+      // permanent delete: superadmin only, deactivated people only (checked in deletePersonPermanently)
+      if (!isSuperActor) throw new HttpError(403, 'only the owner can delete people permanently');
+      const id = parseIntId(segments[1]);
+      const { person, tasksDeleted } = deletePersonPermanently(db, id, clock().toISOString(), { superadminEmail: sup, actorIsSuperadmin: true });
+      audit('person_delete', { id: person.id, email: person.email, name: person.name, tasksDeleted });
+      return ok({ ok: true, tasksDeleted });
+    }
     if (segments.length === 2 && segments[1] === 'self' && method === 'POST') {
       // The superadmin's own person row (own task list): creates it or returns the existing one.
       if (!isSuperActor) throw new HttpError(403, 'superadmin only');

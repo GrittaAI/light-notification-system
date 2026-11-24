@@ -389,8 +389,9 @@ export function toastReplaces(newKind, existingKind) {
 // ---------- local edits (optimistic) ----------
 
 /** A new local task (version 0 = not on the server yet). */
-export function newTask({ id, ownerPersonId, title, dueAt = null, priority = 'medium', notes = '', assignees = [], createdBy = '' }, nowIso) {
+export function newTask({ id, ownerPersonId, title, dueAt = null, priority = 'medium', notes = '', assignees = [], isPrivate = false, createdBy = '' }, nowIso) {
   return {
+    private: !!isPrivate,
     assignees: [...new Set(assignees)].filter((p) => p !== ownerPersonId),
     id, ownerPersonId, title, notes: String(notes || '').slice(0, 10_000), status: 'todo', priority, dueAt, checklist: [], snoozedUntil: null,
     completedAt: null, lastNotifiedAt: null, createdBy, createdAt: nowIso, updatedAt: nowIso, version: 0, deleted: false,
@@ -401,7 +402,7 @@ export function newTask({ id, ownerPersonId, title, dueAt = null, priority = 'me
 export function putBody(t) {
   return {
     ownerPersonId: t.ownerPersonId, title: t.title, notes: t.notes, status: t.status, priority: t.priority,
-    dueAt: t.dueAt, checklist: t.checklist, assignees: t.assignees || [],
+    dueAt: t.dueAt, checklist: t.checklist, assignees: t.assignees || [], private: !!t.private,
   };
 }
 

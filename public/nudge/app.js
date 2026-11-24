@@ -194,6 +194,8 @@ const myOwnerId = () => (S.me && S.me.personId !== null ? S.me.personId : null);
 const meAvatar = (cls) => avatar({ id: myOwnerId(), name: S.me.name || S.me.email, avatarAt: (ownerOf(myOwnerId()) || {}).avatarAt }, cls);
 const pendingFor = (taskId) => S.outbox.some((e) => e.taskId === taskId);
 const isAdmin = () => !!S.me && (S.me.role === 'admin' || S.me.role === 'superadmin');
+/** Only the owner of the list (or the superadmin) makes a task private or public; the server checks this too. */
+const canSetPrivate = (ownerId) => !!S.me && (S.me.role === 'superadmin' || ownerId === myOwnerId());
 const openCount = (ownerId) => [...S.tasks.values()].filter((t) => inList(t, ownerId) && !t.deleted && t.status !== 'done').length;
 const listTitle = () => {
   const o = ownerOf(S.ownerId);
@@ -232,9 +234,9 @@ function afterLocalWrite(taskId, { list = 'now' } = {}) {
   updateTaskPageState(taskId);
   scheduleSync();
 }
-function createTask({ title, dueAt, priority, notes, assignees }) {
+function createTask({ title, dueAt, priority, notes, assignees, isPrivate }) {
   if (!S.active) return undefined;
-  const t = newTask({ id: crypto.randomUUID(), ownerPersonId: S.ownerId, title, dueAt, priority, notes, assignees, createdBy: S.me.email }, nowIso());
+  const t = newTask({ id: crypto.randomUUID(), ownerPersonId: S.ownerId, title, dueAt, priority, notes, assignees, isPrivate: isPrivate && canSetPrivate(S.ownerId), createdBy: S.me.email }, nowIso());
   mutate(t, { kind: 'put', body: putBody(t), baseVersion: null, isCreate: true });
   return t;
 }
@@ -587,6 +589,11 @@ function newTaskSheet(opts) {
   const st = { due: opts.dueIso ? { key: 'pick', iso: opts.dueIso } : null, priority: opts.priority || 'medium', assignees: [], picking: false };
   const content = h('div', {});
   const close = openSheet(content, { label: 'New task', keepOpen: true });
+  const privIn = h('input', { id: 'nt-private', class: 'switch', type: 'checkbox', role: 'switch', 'aria-label': 'Private task' });
+  const privSub = h('span', { class: 'li-sub' });
+  const drawPriv = () => { privSub.textContent = privIn.checked ? 'Only you and the people you share it with can see it' : 'Off: others with access to your list can see it'; };
+  privIn.addEventListener('change', drawPriv);
+  drawPriv();
   const title = h('textarea', { class: 'title-input', id: 'nt-title', rows: '1', maxlength: '200', placeholder: 'What needs doing?', 'aria-label': 'Task title', 'data-autofocus': !voice });
   if (opts.title) title.value = String(opts.title).slice(0, 200);
   const notesIn = h('textarea', { class: 'textarea nt-notes', id: 'nt-notes', rows: '2', maxlength: '10000', placeholder: 'Add notes (optional)', 'aria-label': 'Notes' });
@@ -636,7 +643,7 @@ function newTaskSheet(opts) {
   const submit = () => {
     const text = title.value.trim();
     if (!text) return;
-    createTask({ title: text, dueAt: st.due ? st.due.iso : null, priority: st.priority, notes: notesIn.value.trim(), assignees: st.assignees });
+    createTask({ title: text, dueAt: st.due ? st.due.iso : null, priority: st.priority, notes: notesIn.value.trim(), assignees: st.assignees, isPrivate: privIn.checked });
     close();
     toast(st.due ? `Task added · due ${fmtDateTime(Date.parse(st.due.iso), nowMs())}` : 'Task added');
   };
@@ -654,7 +661,9 @@ function newTaskSheet(opts) {
       notesIn,
       h('div', { class: 'stack' }, h('span', { class: 'field-label' }, 'Due'), dueRow, inlinePick),
       h('div', { class: 'stack' }, h('span', { class: 'field-label' }, 'Priority'), prioRow),
-      (S.meta.team || []).some((p) => p.id !== S.ownerId) && h('div', { class: 'stack' }, h('span', { class: 'field-label' }, 'Share with'), shareBox)),
+      (S.meta.team || []).some((p) => p.id !== S.ownerId) && h('div', { class: 'stack' }, h('span', { class: 'field-label' }, 'Share with'), shareBox),
+      canSetPrivate(S.ownerId) && h('label', { class: 'setting', for: 'nt-private' }, h('span', { class: 'icon-chip' }, icon('lock', 'sm')),
+        h('span', { class: 'li-body' }, h('span', { class: 'li-head' }, 'Private'), privSub), privIn)),
     h('div', { class: 'sheet-actions' }, h('button', { type: 'button', class: 'btn text', onclick: close }, 'Cancel'), addBtn));
   draw();
   autoRows(title, 4);
@@ -1476,6 +1485,7 @@ function taskRow(t) {
     t.dueAt && done && h('span', { class: 'meta' }, icon('check'), `Done ${t.completedAt ? fmtDateTime(Date.parse(t.completedAt), now) : ''}`.trim()),
     isSnoozed(t, now) && h('span', { class: 'meta' }, icon('alarm-clock'), `Snoozed · ${fmtTime(Date.parse(t.snoozedUntil))}`),
     prog && h('span', { class: 'meta' }, icon('list-checks'), `${prog.done}/${prog.total}`),
+    t.private && h('span', { class: 'meta' }, icon('lock'), 'Private'),
     shared && h('span', { class: 'meta' }, icon('users'), `with ${firstName(personLite(others[0]).name)}${others.length > 1 ? ` +${others.length - 1}` : ''}`),
     (t.priority === 'high' || t.priority === 'urgent') && h('span', { class: 'meta' }, icon('flag', `p-${t.priority}-c`), cap(t.priority)),
     t.version === 0 && h('span', { class: 'meta' }, icon('cloud-off'), 'Not synced'),
@@ -1557,6 +1567,9 @@ function renderTask(id) {
   refs.snoozeVal = h('span', { class: 'li-val' });
   refs.peopleLead = h('span', { class: 'avatar-stack' });
   refs.peopleVal = h('span', { class: 'li-val' });
+  refs.privIn = h('input', { id: 'task-private', class: 'switch', type: 'checkbox', role: 'switch', 'aria-label': 'Private task', disabled: !editable || !canSetPrivate(t.ownerPersonId),
+    onchange: (ev) => { editTask(id, { private: ev.target.checked }); toast(ev.target.checked ? 'Private: only you and people on it can see it' : 'No longer private'); } });
+  refs.privSub = h('span', { class: 'li-val' });
   const prop = (lead, label, val, onclick) => listItem({ lead, head: label, sub: val, onclick: editable ? onclick : undefined, trail: editable ? icon('chevron-right', 'sm') : null });
 
   const notes = h('textarea', { class: 'textarea', id: 'notes', maxlength: '10000', placeholder: 'Add notes…', 'aria-label': 'Notes', disabled: !editable });
@@ -1602,6 +1615,8 @@ function renderTask(id) {
         prop(refs.prioIcon, 'Priority', refs.prioVal, () => prioritySheet(S.tasks.get(id).priority, (p) => editTask(id, { priority: p }))),
         prop(icon('alarm-clock'), 'Snooze', refs.snoozeVal, () => snoozeSheet(id)),
         prop(refs.peopleLead, 'People', refs.peopleVal, () => peopleSheet(id)),
+        h('label', { class: 'list-item two private-row', for: 'task-private' }, h('span', { class: 'li-lead' }, icon('lock')),
+          h('span', { class: 'li-body' }, h('span', { class: 'li-head' }, 'Private'), h('span', { class: 'li-sub' }, refs.privSub)), h('span', { class: 'li-trail' }, refs.privIn)),
         listItem({ lead: owner ? avatar(owner, 'sm') : h('span', { class: 'avatar sm' }, '?'), head: 'List', sub: h('span', { class: 'li-val' }, owner ? (owner.id === myOwnerId() ? 'My tasks' : owner.name) : 'Unknown') })),
       h('div', {}, h('div', { class: 'block-label' }, icon('pencil', 'sm'), 'Notes'), notes),
       h('div', {}, h('div', { class: 'block-label' }, icon('list-checks', 'sm'), 'Checklist', h('span', { class: 'spacer' }), refs.clNote),
@@ -1734,6 +1749,8 @@ function refreshTaskPage(id, force) {
     clear(refs.doneBtn).append(icon(t.status === 'done' ? 'rotate-ccw' : 'circle-check-big'), t.status === 'done' ? 'Reopen' : 'Mark as done');
     refs.doneBtn.className = 'btn big' + (t.status === 'done' ? ' tonal' : '');
   }
+  refs.privIn.checked = !!t.private;
+  refs.privSub.textContent = t.private ? 'Only the people on it and the superadmin can see it' : canSetPrivate(t.ownerPersonId) ? 'Off: others with access to this list can see it' : 'Off';
   const peopleKey = [t.ownerPersonId, ...(t.assignees || [])].join('.');
   if (refs.peopleKey !== peopleKey) { refs.peopleKey = peopleKey; drawPeople(t, refs); }
   const clKey = JSON.stringify(t.checklist || []) + '|' + canEditTask(t);
@@ -1765,6 +1782,7 @@ function activityText(a) {
     const names = (ids) => ids.map((i) => firstName(personLite(i).name)).join(', ');
     return [d.assignees.added.length && `Added ${names(d.assignees.added)}`, d.assignees.removed.length && `Removed ${names(d.assignees.removed)}`].filter(Boolean).join(' · ');
   }
+  if (a.action === 'update' && d.changes && d.changes.private && (d.fields || []).length === 1) return d.changes.private.to ? 'Made private' : 'Made public';
   if (a.action === 'update') return `Edited ${(d.fields || []).map((f) => (f === 'assignees' ? 'people' : f)).join(', ') || 'task'}`;
   if (a.action === 'snooze' && d.changes && d.changes.snoozedUntil && d.changes.snoozedUntil.to) {
     return `Snoozed until ${fmtDateTime(Date.parse(d.changes.snoozedUntil.to), nowMs())}`;

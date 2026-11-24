@@ -142,7 +142,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   created_at          TEXT NOT NULL,
   updated_at          TEXT NOT NULL,
   version             INTEGER NOT NULL DEFAULT 1,
-  deleted_at          TEXT
+  deleted_at          TEXT,
+  private             INTEGER NOT NULL DEFAULT 0  -- 1: only the owner, people on the task and the superadmin see it
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_owner_status ON tasks (owner_person_id, status);
 CREATE INDEX IF NOT EXISTS idx_tasks_due ON tasks (due_at);
@@ -247,6 +248,8 @@ function addMissingColumns(db: DB): void {
     if (!hasColumn(db, 'people', 'avatar')) db.exec(`ALTER TABLE people ADD COLUMN avatar BLOB`);
     if (!hasColumn(db, 'people', 'avatar_type')) db.exec(`ALTER TABLE people ADD COLUMN avatar_type TEXT`);
     if (!hasColumn(db, 'people', 'avatar_at')) db.exec(`ALTER TABLE people ADD COLUMN avatar_at TEXT`);
+    // Private tasks: hidden from admins and grant holders; nudges show "Private task" instead of the title.
+    if (!hasColumn(db, 'tasks', 'private')) db.exec(`ALTER TABLE tasks ADD COLUMN private INTEGER NOT NULL DEFAULT 0`);
     // Which product issued the session: a reminders-console session is never valid in Nudge and vice versa.
     if (!hasColumn(db, 'admin_sessions', 'product')) {
       db.exec(`ALTER TABLE admin_sessions ADD COLUMN product TEXT NOT NULL DEFAULT 'reminders'`);
