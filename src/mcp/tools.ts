@@ -7,6 +7,7 @@ import { z } from 'zod';
 import { HttpError, type SessionUser } from '../admin/auth.js';
 import { StoreError } from '../store-errors.js';
 import type { createNudgeApi } from '../nudge/api.js';
+import { repeatLabel, type RepeatRule } from '../tasks/repeat.js';
 
 type Api = ReturnType<typeof createNudgeApi>;
 
@@ -15,7 +16,7 @@ interface Owner extends Person { level: 'view' | 'edit' }
 interface Task {
   id: string; ownerPersonId: number; title: string; notes: string; status: 'todo' | 'in_progress' | 'done'; priority: string;
   dueAt: string | null; checklist: { id: string; text: string; done: boolean }[]; snoozedUntil: string | null; completedAt: string | null;
-  assignees: number[]; private: boolean; version: number; deleted: boolean; createdAt: string; updatedAt: string;
+  assignees: number[]; private: boolean; repeat: RepeatRule | null; repeatOf: string | null; version: number; deleted: boolean; createdAt: string; updatedAt: string;
 }
 
 /** A tool-level failure: shown to the model as an error result (isError), never a protocol error. */
@@ -41,6 +42,22 @@ export function parseDue(raw: string): string {
 }
 
 const PRIORITY = z.enum(['low', 'medium', 'high', 'urgent']);
+const DAY_IDX: Record<string, number> = { sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6 };
+const REPEAT = z.object({
+  freq: z.enum(['hourly', 'daily', 'weekly', 'monthly', 'yearly']),
+  interval: z.number().int().min(1).max(366).optional().describe('Every N hours/days/weeks/months/years (default 1; hourly at most 24)'),
+  days: z.array(z.union([z.number().int().min(0).max(6), z.string()])).optional().describe('weekly only: days like ["mon","tue","wed","thu","fri"] (or 0=Sun..6=Sat)'),
+  until: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional().describe('Last date (IST, YYYY-MM-DD), or omit to repeat forever'),
+}).describe('Repeat rule. Needs a due time; occurrences keep the due time of day (IST). Done keeps a done copy and moves the task to the next date; a missed occurrence moves on by itself.');
+function toRule(r: z.infer<typeof REPEAT>): RepeatRule {
+  const days = r.days?.map((d) => {
+    if (typeof d === 'number') return d;
+    const i = DAY_IDX[d.trim().slice(0, 3).toLowerCase()];
+    if (i === undefined) throw new ToolFail(`Unknown day "${d}". Use mon, tue, wed, thu, fri, sat, sun.`);
+    return i;
+  });
+  return { freq: r.freq, interval: r.interval ?? 1, ...(days && { days }), ...(r.until && { until: r.until }) };
+}
 const ok = (data: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(data, null, 1) }] });
 const err = (message: string) => ({ content: [{ type: 'text' as const, text: message }], isError: true });
 
@@ -117,6 +134,8 @@ export function createNudgeMcpServer(api: Api, user: SessionUser, opts: { appNam
       list: nameOf(t.ownerPersonId, p),
       ...(t.assignees.length && { sharedWith: t.assignees.map((id) => nameOf(id, p)) }),
       ...(t.private && { private: true }),
+      ...(t.repeat && { repeats: repeatLabel(t.repeat) }),
+      ...(t.repeatOf && { completedOccurrenceOf: t.repeatOf }),
       ...(t.deleted && { deleted: true }),
       ...(full ? { notes: t.notes, checklist: t.checklist.map((c) => ({ text: c.text, done: c.done })), created: fmtIst(t.createdAt), updated: fmtIst(t.updatedAt) }
         : { ...(t.notes && { notes: t.notes.length > 200 ? `${t.notes.slice(0, 200)}…` : t.notes }), ...(t.checklist.length && { checklist: `${t.checklist.filter((c) => c.done).length}/${t.checklist.length} done` }) }),
@@ -211,6 +230,7 @@ export function createNudgeMcpServer(api: Api, user: SessionUser, opts: { appNam
       share_with: z.array(z.union([z.string(), z.number()])).max(20).optional().describe('Team members to put on the task (names or ids)'),
       private: z.boolean().optional().describe('Only the owner, people on it and the superadmin can see it; nudges hide the title. Only for your own list.'),
       checklist: z.array(z.string().min(1).max(300)).max(100).optional().describe('Checklist steps'),
+      repeat: REPEAT.optional(),
     }),
   }, run(async (a) => {
     const owner = a.list !== undefined ? (await resolvePerson(a.list, 'lists')).id : user.personId;
@@ -221,6 +241,7 @@ export function createNudgeMcpServer(api: Api, user: SessionUser, opts: { appNam
       ...(a.share_with && { assignees: await peopleIds(a.share_with) }),
       ...(a.private !== undefined && { private: a.private }),
       ...(a.checklist && { checklist: checklistFrom(a.checklist) }),
+      ...(a.repeat && { repeat: toRule(a.repeat) }),
     };
     const t = await call<Task>('PUT', `/api/app/tasks/${crypto.randomUUID()}`, body);
     const past = t.dueAt && Date.parse(t.dueAt) < opts.now().getTime();
@@ -242,6 +263,7 @@ export function createNudgeMcpServer(api: Api, user: SessionUser, opts: { appNam
       share_with: z.array(z.union([z.string(), z.number()])).max(20).optional(),
       private: z.boolean().optional(),
       checklist: z.array(z.union([z.string().min(1).max(300), z.object({ text: z.string().min(1).max(300), done: z.boolean().optional() })])).max(100).optional(),
+      repeat: REPEAT.nullable().optional().describe('A new repeat rule, or null to stop repeating'),
     }),
   }, run(async (a) => {
     for (let attempt = 0; ; attempt++) {
@@ -259,6 +281,7 @@ export function createNudgeMcpServer(api: Api, user: SessionUser, opts: { appNam
         checklist: a.checklist ? checklistFrom(a.checklist, base.checklist) : base.checklist,
         assignees: a.share_with ? await peopleIds(a.share_with) : base.assignees,
         private: a.private ?? base.private,
+        repeat: a.repeat === undefined ? base.repeat : a.repeat === null ? null : toRule(a.repeat),
         baseVersion: base.version,
       };
       const res = await call<Task & { error?: string }>('PUT', `/api/app/tasks/${t.id}`, body);
@@ -270,7 +293,7 @@ export function createNudgeMcpServer(api: Api, user: SessionUser, opts: { appNam
   const action = (name: string, title: string, description: string, path: string, extra: Record<string, unknown> = {}) =>
     server.registerTool(name, { title, description, inputSchema: z.object({ task_id: z.string() }), annotations: { idempotentHint: true, ...extra } },
       run(async (a: { task_id: string }) => ({ task: await view(await call<Task>('POST', `/api/app/tasks/${encodeURIComponent(a.task_id)}/${path}`, {}), true) })));
-  action('complete_task', 'Mark done', 'Marks a task done (for everyone on it). Its nudges stop.', 'done');
+  action('complete_task', 'Mark done', 'Marks a task done (for everyone on it). Its nudges stop. A repeating task keeps a done copy of this occurrence and moves to its next date.', 'done');
   action('reopen_task', 'Reopen', 'Reopens a done task; it is nudged again if it has a due time.', 'reopen');
   action('unsnooze_task', 'Cancel snooze', 'Cancels a snooze so the task is nudged again.', 'unsnooze');
 
@@ -307,7 +330,7 @@ export function createNudgeMcpServer(api: Api, user: SessionUser, opts: { appNam
     if (!t.deleted) return { task: await view(t, true), note: 'It was not deleted.' };
     const res = await call<Task>('PUT', `/api/app/tasks/${t.id}`, {
       ownerPersonId: t.ownerPersonId, title: t.title, notes: t.notes, priority: t.priority, dueAt: t.dueAt, status: t.status,
-      checklist: t.checklist, assignees: t.assignees, private: t.private, baseVersion: t.version, deleted: false,
+      checklist: t.checklist, assignees: t.assignees, private: t.private, repeat: t.repeat, baseVersion: t.version, deleted: false,
     });
     return { restored: await view(res, true) };
   }));

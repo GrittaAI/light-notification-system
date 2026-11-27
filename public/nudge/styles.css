@@ -636,3 +636,11 @@ label.private-row:has(.switch:disabled) { cursor: default; }
 .sheet-body > label.setting { padding: 8px 0; min-height: 56px; }
 .conn-row { align-items: center; gap: 12px; }
 .conn-row .li-body { flex: 1; min-width: 0; }
+/* repeat picker */
+.repeat-every { align-items: center; gap: 8px; flex-wrap: wrap; }
+.repeat-every .num-input { width: 84px; }
+.repeat-every select { width: auto; flex: 1 1 120px; }
+.day-row { display: flex; gap: 6px; flex-wrap: wrap; }
+.day-btn { width: 40px; height: 40px; border-radius: 50%; border: 1px solid var(--outline); background: transparent; color: var(--on-surface); font: inherit; cursor: pointer; }
+.day-btn[aria-pressed="true"] { background: var(--primary); border-color: var(--primary); color: var(--on-primary); }
+#repeat-summary .icon { vertical-align: -2px; }

@@ -1,9 +1,11 @@
 // Task repository: validation, optimistic versioning, the single place that re-arms alerts, and activity rows.
 // Access checks happen in the API layer (access.ts) before these functions are called.
 
+import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { DB } from '../db.js';
-import { parseOrThrow } from '../store-errors.js';
+import { parseOrThrow, StoreError } from '../store-errors.js';
+import { nextOccurrence, type RepeatRule, repeatSchema } from './repeat.js';
 
 export type TaskStatus = 'todo' | 'in_progress' | 'done';
 export type TaskPriority = 'low' | 'medium' | 'high' | 'urgent';
@@ -31,6 +33,10 @@ export interface TaskRow {
   assignees: number[];
   /** Only the owner, people on the task and the superadmin see it; nudges hide the title. */
   private: boolean;
+  /** Repeat rule (needs dueAt): done keeps a done copy and moves the task to its next date. */
+  repeat: RepeatRule | null;
+  /** On the done copy of one occurrence: the repeating task it came from. */
+  repeatOf: string | null;
 }
 
 export interface TaskDbRow {
@@ -38,16 +44,19 @@ export interface TaskDbRow {
   due_at: string | null; checklist_json: string; snoozed_until: string | null; completed_at: string | null;
   first_alert_sent_at: string | null; last_notified_at: string | null; created_by: string; created_at: string;
   updated_at: string; version: number; deleted_at: string | null; private: number;
+  repeat: string | null; repeat_of: string | null;
 }
 
 export function toTask(r: TaskDbRow): TaskRow {
   let checklist: ChecklistItem[] = [];
   try { checklist = JSON.parse(r.checklist_json) as ChecklistItem[]; } catch { /* corrupt: show empty */ }
+  let repeat: RepeatRule | null = null;
+  try { repeat = r.repeat ? (JSON.parse(r.repeat) as RepeatRule) : null; } catch { /* corrupt: not repeating */ }
   return {
     id: r.id, ownerPersonId: r.owner_person_id, title: r.title, notes: r.notes, status: r.status, priority: r.priority,
     dueAt: r.due_at, checklist, snoozedUntil: r.snoozed_until, completedAt: r.completed_at,
     firstAlertSentAt: r.first_alert_sent_at, lastNotifiedAt: r.last_notified_at, createdBy: r.created_by,
-    createdAt: r.created_at, updatedAt: r.updated_at, version: r.version, deletedAt: r.deleted_at, assignees: [], private: r.private === 1,
+    createdAt: r.created_at, updatedAt: r.updated_at, version: r.version, deletedAt: r.deleted_at, assignees: [], private: r.private === 1, repeat, repeatOf: r.repeat_of ?? null,
   };
 }
 
@@ -104,6 +113,8 @@ export const taskInputSchema = z.object({
   assignees: z.array(z.number().int().positive(), { error: 'Choose people from the team' }).max(20, 'Add at most 20 people').optional(),
   /** Private: only the owner, people on the task and the superadmin see it. */
   private: z.boolean({ error: 'Turn private on or off' }).optional(),
+  /** Repeat rule, or null to stop repeating. Needs a due time. */
+  repeat: repeatSchema.nullable().optional(),
   baseVersion: z.number().int().min(1).optional(),
   /** Only `false` is accepted: it undeletes a soft-deleted task. Use DELETE to delete. */
   deleted: z.literal(false, { error: 'Use the delete action to delete a task' }).optional(),
@@ -157,11 +168,11 @@ export function listActivity(db: DB, taskId: string, limit = 200) {
 // ---------- the single place that decides state transitions and re-arming ----------
 
 type Mutable = Pick<TaskRow,
-  'ownerPersonId' | 'title' | 'notes' | 'status' | 'priority' | 'dueAt' | 'checklist' | 'snoozedUntil' | 'completedAt' | 'firstAlertSentAt' | 'deletedAt' | 'private'>;
+  'ownerPersonId' | 'title' | 'notes' | 'status' | 'priority' | 'dueAt' | 'checklist' | 'snoozedUntil' | 'completedAt' | 'firstAlertSentAt' | 'deletedAt' | 'private' | 'repeat'>;
 
-const FIELDS: (keyof Mutable)[] = ['ownerPersonId', 'title', 'notes', 'status', 'priority', 'dueAt', 'checklist', 'snoozedUntil', 'completedAt', 'deletedAt', 'private'];
+const FIELDS: (keyof Mutable)[] = ['ownerPersonId', 'title', 'notes', 'status', 'priority', 'dueAt', 'checklist', 'snoozedUntil', 'completedAt', 'deletedAt', 'private', 'repeat'];
 /** Fields whose before/after values are small enough to keep in the activity details. */
-const SHOWN = new Set<keyof Mutable>(['ownerPersonId', 'status', 'priority', 'dueAt', 'snoozedUntil', 'deletedAt', 'private']);
+const SHOWN = new Set<keyof Mutable>(['ownerPersonId', 'status', 'priority', 'dueAt', 'snoozedUntil', 'deletedAt', 'private', 'repeat']);
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
@@ -173,7 +184,7 @@ const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
 export function transition(prev: Mutable | null, patch: Partial<Mutable>, nowIso: string): { next: Mutable; changed: string[]; rearmed: boolean } {
   const base: Mutable = prev ?? {
     ownerPersonId: 0, title: '', notes: '', status: 'todo', priority: 'medium', dueAt: null, checklist: [],
-    snoozedUntil: null, completedAt: null, firstAlertSentAt: null, deletedAt: null, private: false,
+    snoozedUntil: null, completedAt: null, firstAlertSentAt: null, deletedAt: null, private: false, repeat: null,
   };
   const next: Mutable = { ...base, ...patch };
   let rearm = prev === null;
@@ -210,22 +221,24 @@ export type SaveResult = { ok: true; task: TaskRow } | { ok: false; conflict: Ta
  * `assignees`: the new set of people on the task (undefined: unchanged). `rearmed` also re-arms every assignee.
  */
 function persist(db: DB, id: string, prev: TaskRow | null, next: Mutable, changed: string[], action: string, actor: string, nowIso: string,
-  rearmed = false, assignees?: { set: number[]; added: number[]; removed: number[] }): TaskRow {
+  rearmed = false, assignees?: { set: number[]; added: number[]; removed: number[] }, extra?: Record<string, unknown>): TaskRow {
   return db.transaction(() => {
     if (!prev) {
       db.prepare(
         `INSERT INTO tasks (id, owner_person_id, title, notes, status, priority, due_at, checklist_json, snoozed_until, completed_at,
-           first_alert_sent_at, last_notified_at, created_by, created_at, updated_at, version, deleted_at, private)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 1, ?, ?)`,
+           first_alert_sent_at, last_notified_at, created_by, created_at, updated_at, version, deleted_at, private, repeat)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 1, ?, ?, ?)`,
       ).run(id, next.ownerPersonId, next.title, next.notes, next.status, next.priority, next.dueAt, JSON.stringify(next.checklist),
-        next.snoozedUntil, next.completedAt, next.firstAlertSentAt, actor, nowIso, nowIso, next.deletedAt, next.private ? 1 : 0);
+        next.snoozedUntil, next.completedAt, next.firstAlertSentAt, actor, nowIso, nowIso, next.deletedAt, next.private ? 1 : 0,
+        next.repeat ? JSON.stringify(next.repeat) : null);
     } else {
       const info = db.prepare(
         `UPDATE tasks SET owner_person_id = ?, title = ?, notes = ?, status = ?, priority = ?, due_at = ?, checklist_json = ?,
-           snoozed_until = ?, completed_at = ?, first_alert_sent_at = ?, deleted_at = ?, private = ?, updated_at = ?, version = version + 1
+           snoozed_until = ?, completed_at = ?, first_alert_sent_at = ?, deleted_at = ?, private = ?, repeat = ?, updated_at = ?, version = version + 1
          WHERE id = ? AND version = ?`,
       ).run(next.ownerPersonId, next.title, next.notes, next.status, next.priority, next.dueAt, JSON.stringify(next.checklist),
-        next.snoozedUntil, next.completedAt, next.firstAlertSentAt, next.deletedAt, next.private ? 1 : 0, nowIso, id, prev.version);
+        next.snoozedUntil, next.completedAt, next.firstAlertSentAt, next.deletedAt, next.private ? 1 : 0,
+        next.repeat ? JSON.stringify(next.repeat) : null, nowIso, id, prev.version);
       if (info.changes !== 1) throw new Error('task changed concurrently');
     }
     if (assignees) {
@@ -238,6 +251,7 @@ function persist(db: DB, id: string, prev: TaskRow | null, next: Mutable, change
     if (rearmed && prev) db.prepare(`UPDATE task_assignees SET first_alert_sent_at = NULL WHERE task_id = ?`).run(id);
     const details = activityDetails(prev, next, changed);
     if (assignees && (assignees.added.length || assignees.removed.length)) Object.assign(details, { assignees: { added: assignees.added, removed: assignees.removed } });
+    if (extra) Object.assign(details, extra);
     if (changed.length > 0 || !prev) addActivity(db, id, actor, action, nowIso, details);
     return getTask(db, id)!;
   })();
@@ -262,12 +276,14 @@ export function saveTask(db: DB, id: string, input: TaskInput, actor: { email: s
     ...(input.dueAt !== undefined && { dueAt: input.dueAt }),
     ...(input.checklist !== undefined && { checklist: input.checklist }),
     ...(input.private !== undefined && { private: input.private }),
+    ...(input.repeat !== undefined && { repeat: input.repeat }),
     ...(input.deleted === false && { deletedAt: null }),
   };
   const owner = input.ownerPersonId ?? prev?.ownerPersonId ?? actor.personId;
   if (owner === null || owner === undefined) throw new Error('owner required'); // callers validate this first
   patch.ownerPersonId = owner;
   const { next, changed, rearmed } = transition(prev, patch, nowIso);
+  if (next.repeat && !next.dueAt) throw new StoreError('validation', 'validation failed', { repeat: 'Pick a due time for a repeating task' });
   // people on the task: never the owner, no duplicates; an owner change drops the new owner from the list
   let assignees: { set: number[]; added: number[]; removed: number[] } | undefined;
   const current = prev ? prev.assignees : [];
@@ -289,6 +305,7 @@ export function applyAction(db: DB, task: TaskRow, action: TaskAction, actor: st
   let patch: Partial<Mutable> | null = null;
   switch (action) {
     case 'done':
+      if (task.status !== 'done' && task.repeat && task.dueAt) return completeOccurrence(db, task, actor, nowIso, {});
       if (task.status !== 'done') patch = { status: 'done' };
       break;
     case 'reopen':
@@ -308,4 +325,89 @@ export function applyAction(db: DB, task: TaskRow, action: TaskAction, actor: st
   const { next, changed, rearmed } = transition(task, patch, nowIso);
   if (changed.length === 0) return task;
   return persist(db, task.id, task, next, changed, action, actor, nowIso, rearmed);
+}
+
+// ---------- repeating tasks ----------
+
+/** The task at its next occurrence: back to To do, checklist unticked, snooze cleared (transition re-arms the nudge). */
+function advancePatch(task: TaskRow, nextDue: string): Partial<Mutable> {
+  return { dueAt: nextDue, status: 'todo', snoozedUntil: null, checklist: task.checklist.map((c) => ({ ...c, done: false })) };
+}
+
+/**
+ * Done on a repeating task: a done copy of this occurrence is kept (history, Done list, calendar) and the task moves
+ * to its next date. `copyId` (chosen by the app) makes it idempotent: a retried request finds the copy and does
+ * nothing. `occurrence` (the due time the person completed): when the task has already moved past it (skipped
+ * meanwhile), only the copy is recorded. When the rule has ended, the task is simply marked done.
+ */
+export function completeOccurrence(db: DB, task: TaskRow, actor: string, nowIso: string, opts: { copyId?: string; occurrence?: string }): TaskRow {
+  if (!task.repeat || !task.dueAt || task.deletedAt !== null) return task;
+  if (opts.copyId && getTask(db, opts.copyId)) return task; // already applied
+  const occurrence = opts.occurrence ?? task.dueAt;
+  if (occurrence > task.dueAt) return task; // a future occurrence cannot be completed yet
+  const behind = occurrence < task.dueAt;
+  if (!behind && task.status === 'done') return task;
+  const next = behind ? null : nextOccurrence(task.repeat, task.dueAt, Math.max(Date.parse(nowIso), Date.parse(task.dueAt)));
+  if (!behind && !next) {
+    // the repeat has ended: an ordinary done
+    const { next: n, changed, rearmed } = transition(task, { status: 'done' }, nowIso);
+    return persist(db, task.id, task, n, changed, 'done', actor, nowIso, rearmed, undefined, { repeatEnded: true });
+  }
+  const copyId = opts.copyId ?? randomUUID();
+  return db.transaction(() => {
+    db.prepare(
+      `INSERT INTO tasks (id, owner_person_id, title, notes, status, priority, due_at, checklist_json, snoozed_until, completed_at,
+         first_alert_sent_at, last_notified_at, created_by, created_at, updated_at, version, deleted_at, private, repeat, repeat_of)
+       VALUES (?, ?, ?, ?, 'done', ?, ?, ?, NULL, ?, ?, NULL, ?, ?, ?, 1, NULL, ?, NULL, ?)`,
+    ).run(copyId, task.ownerPersonId, task.title, task.notes, task.priority, occurrence, JSON.stringify(task.checklist), nowIso, nowIso,
+      actor, nowIso, nowIso, task.private ? 1 : 0, task.id);
+    const ins = db.prepare(`INSERT OR IGNORE INTO task_assignees (task_id, person_id, added_by, added_at, first_alert_sent_at) VALUES (?, ?, ?, ?, ?)`);
+    for (const p of task.assignees) ins.run(copyId, p, actor, nowIso, nowIso);
+    addActivity(db, copyId, actor, 'done', nowIso, { fields: ['status'], changes: {}, fromRepeat: task.id, occurrence });
+    if (behind) {
+      addActivity(db, task.id, actor, 'repeat_done', nowIso, { fields: [], changes: {}, occurrence, copyId });
+      return getTask(db, task.id)!;
+    }
+    const { next: n, changed, rearmed } = transition(task, advancePatch(task, next!), nowIso);
+    return persist(db, task.id, task, n, changed, 'repeat_done', actor, nowIso, rearmed, undefined, { occurrence, next, copyId });
+  })();
+}
+
+/** Undo of a repeating done: the copy is deleted and the task goes back to that occurrence (as it was). */
+export function undoOccurrence(db: DB, task: TaskRow, copyId: string, actor: string, nowIso: string): TaskRow {
+  const copy = getTask(db, copyId);
+  if (!copy || copy.repeatOf !== task.id || copy.deletedAt !== null || task.deletedAt !== null || !copy.dueAt) return task;
+  const due = copy.dueAt;
+  return db.transaction(() => {
+    const { next: c, changed: cc } = transition(copy, { deletedAt: nowIso }, nowIso);
+    persist(db, copy.id, copy, c, cc, 'delete', actor, nowIso);
+    if (!task.dueAt || due >= task.dueAt) return getTask(db, task.id)!; // the task never moved past it
+    const { next: n, changed, rearmed } = transition(task, { dueAt: due, status: 'todo', checklist: copy.checklist }, nowIso);
+    return persist(db, task.id, task, n, changed, 'repeat_undo', actor, nowIso, rearmed, undefined, { occurrence: due });
+  })();
+}
+
+/**
+ * Missed occurrences: when the next occurrence's nudge time (its due time minus the owner's lead) arrives and the
+ * current one is still not done, the task moves on to the next occurrence (logged as repeat_skip in its activity).
+ * Called every minute by the nudge job. Returns how many tasks moved.
+ */
+export function advanceMissedRepeats(db: DB, now: Date, leadMinutesFor: (ownerPersonId: number) => number): number {
+  const nowIso = now.toISOString();
+  const rows = db.prepare(`SELECT * FROM tasks WHERE repeat IS NOT NULL AND deleted_at IS NULL AND status != 'done' AND due_at IS NOT NULL AND due_at <= ?`)
+    .all(nowIso) as TaskDbRow[];
+  let moved = 0;
+  for (const row of rows) {
+    const task = withAssignees(db, [toTask(row)])[0]!;
+    if (!task.repeat || !task.dueAt) continue;
+    const leadMs = leadMinutesFor(task.ownerPersonId) * 60_000;
+    const upcoming = nextOccurrence(task.repeat, task.dueAt, Date.parse(task.dueAt));
+    if (!upcoming || Date.parse(upcoming) - leadMs > now.getTime()) continue;
+    const target = nextOccurrence(task.repeat, task.dueAt, now.getTime() - leadMs);
+    if (!target) continue;
+    const { next, changed, rearmed } = transition(task, advancePatch(task, target), nowIso);
+    persist(db, task.id, task, next, changed, 'repeat_skip', 'system', nowIso, rearmed, undefined, { missed: task.dueAt, next: target });
+    moved += 1;
+  }
+  return moved;
 }

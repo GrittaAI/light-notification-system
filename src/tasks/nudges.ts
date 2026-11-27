@@ -6,7 +6,7 @@ import { logger } from '../logger.js';
 import { type PersonDbRow, type PersonRow, toPerson } from '../people.js';
 import type { WhatsApp } from '../whatsapp.js';
 import { getTaskSettings, type TaskSettings } from './settings.js';
-import { type TaskDbRow, type TaskRow, toTask } from './store.js';
+import { advanceMissedRepeats, type TaskDbRow, type TaskRow, toTask } from './store.js';
 
 const log = logger.child({ module: 'task-nudges' });
 
@@ -233,6 +233,15 @@ export async function runTaskNudges(db: DB, deps: NudgeDeps, now: Date = new Dat
   try {
     const settings: DigestSettings = { ...getTaskSettings(db), ...(deps.appName && { appName: deps.appName }) };
     const people = (db.prepare(`SELECT * FROM people WHERE active = 1 ORDER BY id`).all() as PersonDbRow[]).map(toPerson);
+    // repeating tasks whose next occurrence is about to be nudged move on from a missed one first (own guard:
+    // a problem here must never stop the nudges)
+    try {
+      const leadOf = new Map(people.map((p) => [p.id, effectiveSettings(p, settings).leadMinutes]));
+      const moved = advanceMissedRepeats(db, now, (owner) => leadOf.get(owner) ?? settings.leadMinutes);
+      if (moved) log.info('repeating tasks moved past missed occurrences', { moved });
+    } catch (err) {
+      log.error('advancing repeating tasks failed', { err });
+    }
     const tasksByOwner = new Map<number, TaskRow[]>();
     const rows = db
       .prepare(

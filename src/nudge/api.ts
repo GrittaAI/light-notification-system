@@ -22,7 +22,7 @@ import { disconnect, listConnections } from '../mcp/oauth.js';
 const log = logger.child({ module: 'nudge-api' });
 const TEST_NUDGE_COOLDOWN_MS = 30_000;
 import {
-  applyAction, assignedTaskIds, getTask, listActivity, listAssigned, listTasks, parseTaskInput, publicTask, saveTask, snoozeSchema,
+  applyAction, assignedTaskIds, completeOccurrence, getTask, undoOccurrence, listActivity, listAssigned, listTasks, parseTaskInput, publicTask, saveTask, snoozeSchema,
   type TaskRow, UUID_V4,
 } from '../tasks/store.js';
 
@@ -38,6 +38,10 @@ export interface NudgeApiDeps {
 }
 
 const VOICE_PER_MIN = 20;
+const doneSchema = z.object({
+  copyId: z.string().regex(UUID_V4, 'copyId must be a UUID v4').optional(),
+  occurrence: z.string().refine((v) => !Number.isNaN(Date.parse(v)), 'occurrence must be a date-time').transform((v) => new Date(v).toISOString()).optional(),
+});
 const voiceSchema = z.object({ text: z.string({ error: 'say something first' }).trim().min(1, 'say something first').max(500, 'that was too long; try a shorter sentence') });
 
 const ok = (body: unknown, status = 200): ApiResult => ({ status, body });
@@ -147,6 +151,10 @@ export function createNudgeApi(deps: NudgeApiDeps) {
     const moving = !existing || newOwner !== existing.ownerPersonId;
     if (moving && !canEdit(db, user, newOwner)) throw new HttpError(403, 'you cannot edit that list');
     checkAssignees(input, existing);
+    // "done" on a repeating task through PUT works like the done action: a done copy, and the task moves on
+    const repeating = input.repeat !== undefined ? input.repeat : existing?.repeat ?? null;
+    const completeAfter = !!existing && input.status === 'done' && existing.status !== 'done' && !!repeating;
+    if (completeAfter) delete input.status;
     // only the owner (of the list it is in now) or the superadmin turns private on or off
     if (input.private !== undefined && input.private !== (existing?.private ?? false)
       && user.role !== 'superadmin' && user.personId !== (existing?.ownerPersonId ?? newOwner)) {
@@ -154,6 +162,7 @@ export function createNudgeApi(deps: NudgeApiDeps) {
     }
     const r = saveTask(db, id, { ...input, ownerPersonId: newOwner }, user, clock().toISOString());
     if (!r.ok) return ok({ error: 'conflict', task: publicTask(r.conflict) }, 409);
+    if (completeAfter) return ok(publicTask(completeOccurrence(db, r.task, user.email, clock().toISOString(), {})));
     return ok(publicTask(r.task), existing ? 200 : 201);
   }
 
@@ -203,7 +212,21 @@ export function createNudgeApi(deps: NudgeApiDeps) {
       taskFor(user, id, false);
       return ok(listActivity(db, id));
     }
-    if (segments.length === 4 && method === 'POST' && ['done', 'reopen', 'snooze', 'unsnooze'].includes(action!)) {
+    if (segments.length === 4 && method === 'POST' && action === 'done') {
+      // a repeating task: the app sends the done copy's id (idempotency) and the occurrence it completed
+      const task = taskFor(user, id, true);
+      const o = parseOrThrow(doneSchema, body ?? {});
+      if (task.repeat && (o.copyId || o.occurrence)) {
+        return ok(publicTask(completeOccurrence(db, task, user.email, clock().toISOString(), { ...(o.copyId && { copyId: o.copyId }), ...(o.occurrence && { occurrence: o.occurrence }) })));
+      }
+      return ok(publicTask(applyAction(db, task, 'done', user.email, clock().toISOString())));
+    }
+    if (segments.length === 4 && method === 'POST' && action === 'undo-done') {
+      const task = taskFor(user, id, true);
+      const { copyId } = parseOrThrow(z.object({ copyId: z.string().regex(UUID_V4, 'copyId must be a UUID v4') }), body ?? {});
+      return ok(publicTask(undoOccurrence(db, task, copyId, user.email, clock().toISOString())));
+    }
+    if (segments.length === 4 && method === 'POST' && ['reopen', 'snooze', 'unsnooze'].includes(action!)) {
       const task = taskFor(user, id, true);
       const minutes = action === 'snooze' ? parseOrThrow(snoozeSchema, body).minutes : undefined;
       return ok(publicTask(applyAction(db, task, action as 'done', user.email, clock().toISOString(), minutes)));

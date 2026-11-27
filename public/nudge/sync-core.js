@@ -165,12 +165,18 @@ export function enqueue(outbox, op) {
     return [...outbox, { seq, taskId: op.taskId, kind: 'put', body: op.body, baseVersion: op.baseVersion ?? null, isCreate: !!op.isCreate }];
   }
   if (op.kind === 'action') {
-    const entry = { seq, taskId: op.taskId, kind: 'action', action: op.action, ...(op.minutes !== undefined && { minutes: op.minutes }) };
+    const entry = { seq, taskId: op.taskId, kind: 'action', action: op.action, ...(op.minutes !== undefined && { minutes: op.minutes }),
+      ...(op.copyId && { copyId: op.copyId }), ...(op.occurrence && { occurrence: op.occurrence }) };
+    // undoing a repeating "done" that was never sent: just forget the done
+    if (op.action === 'undo-done' && last && last.kind === 'action' && last.action === 'done' && last.copyId === op.copyId) {
+      return outbox.filter((_e, k) => k !== i);
+    }
     const isSnoozeish = (a) => a === 'snooze' || a === 'unsnooze';
     if (last && last.kind === 'action' && isSnoozeish(last.action) && isSnoozeish(op.action)) {
       return outbox.map((e, k) => (k === i ? { ...entry, seq: e.seq } : e));
     }
-    if (last && last.kind === 'action' && last.action === op.action && op.action !== 'snooze') return outbox;
+    // (a repeating task's dones each complete a different occurrence: never merged)
+    if (last && last.kind === 'action' && last.action === op.action && op.action !== 'snooze' && !op.copyId) return outbox;
     return [...outbox, entry];
   }
   if (op.kind === 'delete') {
@@ -200,7 +206,7 @@ export function mergeOutbox(stored, memory) {
   return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
 }
 
-export const pendingTaskIds = (outbox) => new Set(outbox.map((e) => e.taskId));
+export const pendingTaskIds = (outbox) => new Set(outbox.flatMap((e) => (e.copyId ? [e.taskId, e.copyId] : [e.taskId])));
 
 const sameJson = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const EDITABLE = ['title', 'notes', 'status', 'priority', 'dueAt', 'checklist'];
@@ -217,7 +223,10 @@ export function requestFor(entry, baseVersion) {
     return { method: 'PUT', path: `/api/app/tasks/${id}`, body: baseVersion ? { ...entry.body, baseVersion } : { ...entry.body } };
   }
   if (entry.kind === 'action') {
-    return { method: 'POST', path: `/api/app/tasks/${id}/${entry.action}`, body: entry.action === 'snooze' ? { minutes: entry.minutes } : {} };
+    const body = entry.action === 'snooze' ? { minutes: entry.minutes }
+      : entry.action === 'done' && entry.copyId ? { copyId: entry.copyId, occurrence: entry.occurrence }
+        : entry.action === 'undo-done' ? { copyId: entry.copyId } : {};
+    return { method: 'POST', path: `/api/app/tasks/${id}/${entry.action}`, body };
   }
   return { method: 'DELETE', path: `/api/app/tasks/${id}`, body: undefined };
 }
@@ -389,9 +398,9 @@ export function toastReplaces(newKind, existingKind) {
 // ---------- local edits (optimistic) ----------
 
 /** A new local task (version 0 = not on the server yet). */
-export function newTask({ id, ownerPersonId, title, dueAt = null, priority = 'medium', notes = '', assignees = [], isPrivate = false, createdBy = '' }, nowIso) {
+export function newTask({ id, ownerPersonId, title, dueAt = null, priority = 'medium', notes = '', assignees = [], isPrivate = false, repeat = null, createdBy = '' }, nowIso) {
   return {
-    private: !!isPrivate,
+    private: !!isPrivate, repeat: dueAt ? repeat : null, repeatOf: null,
     assignees: [...new Set(assignees)].filter((p) => p !== ownerPersonId),
     id, ownerPersonId, title, notes: String(notes || '').slice(0, 10_000), status: 'todo', priority, dueAt, checklist: [], snoozedUntil: null,
     completedAt: null, lastNotifiedAt: null, createdBy, createdAt: nowIso, updatedAt: nowIso, version: 0, deleted: false,
@@ -402,7 +411,7 @@ export function newTask({ id, ownerPersonId, title, dueAt = null, priority = 'me
 export function putBody(t) {
   return {
     ownerPersonId: t.ownerPersonId, title: t.title, notes: t.notes, status: t.status, priority: t.priority,
-    dueAt: t.dueAt, checklist: t.checklist, assignees: t.assignees || [], private: !!t.private,
+    dueAt: t.dueAt, checklist: t.checklist, assignees: t.assignees || [], private: !!t.private, repeat: t.dueAt ? t.repeat || null : null,
   };
 }
 

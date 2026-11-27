@@ -4,6 +4,7 @@
 import * as idb from './idb.js';
 import { renderAdminPage, renderNudgeSettingsPage } from './admin.js';
 import { hasDevanagari, parseVoiceTask } from './voice-parse.js';
+import { DAY_NAMES, nextOccurrence, presetRules, repeatLabel, sameRule } from './repeat.js';
 import {
   applyActionLocal, applyPushed, calendarMonth, checklistProgress, DAY_MS, dayKey, dayKeyStart, fmtDayKey, shiftMonth, tasksOnDay, diffOutbox, dueChip, enqueue, mergeOutbox, newOwnerIds, fmtDateTime, fmtRelative, fmtTime, groupTasks,
   isoToIstInput, isSnoozed, istAt, istInputToIso, istParts, mergePull, newTask, pendingTaskIds, pruneInvisible, pushOutbox, putBody,
@@ -234,9 +235,9 @@ function afterLocalWrite(taskId, { list = 'now' } = {}) {
   updateTaskPageState(taskId);
   scheduleSync();
 }
-function createTask({ title, dueAt, priority, notes, assignees, isPrivate }) {
+function createTask({ title, dueAt, priority, notes, assignees, isPrivate, repeat }) {
   if (!S.active) return undefined;
-  const t = newTask({ id: crypto.randomUUID(), ownerPersonId: S.ownerId, title, dueAt, priority, notes, assignees, isPrivate: isPrivate && canSetPrivate(S.ownerId), createdBy: S.me.email }, nowIso());
+  const t = newTask({ id: crypto.randomUUID(), ownerPersonId: S.ownerId, title, dueAt, priority, notes, assignees, isPrivate: isPrivate && canSetPrivate(S.ownerId), repeat: repeat || null, createdBy: S.me.email }, nowIso());
   mutate(t, { kind: 'put', body: putBody(t), baseVersion: null, isCreate: true });
   return t;
 }
@@ -268,8 +269,117 @@ function deleteTask(id) {
 }
 function markDone(id) {
   if (!S.active) return;
+  const t = S.tasks.get(id);
+  if (t && t.repeat && t.dueAt && t.status !== 'done' && canEditTask(t)) return markRepeatDone(t);
   actOn(id, 'done');
   toast('Task completed', { timeout: 5000, action: { label: 'Undo', fn: () => actOn(id, 'reopen') } });
+}
+/**
+ * Done on a repeating task, offline-first: a done copy of this occurrence appears at once and the task moves to its
+ * next date (the server does the same; the copy's id makes a retried request harmless). Undo puts both back.
+ */
+function markRepeatDone(t) {
+  const now = nowIso();
+  const next = nextOccurrence(t.repeat, t.dueAt, Math.max(Date.parse(now), Date.parse(t.dueAt)));
+  if (!next) { actOn(t.id, 'done'); toast('Task completed · the repeat has ended'); return; }
+  const copyId = crypto.randomUUID();
+  const copy = { ...t, id: copyId, status: 'done', completedAt: now, snoozedUntil: null, repeat: null, repeatOf: t.id, version: 0, updatedAt: now, createdAt: now };
+  const moved = { ...t, dueAt: next, status: 'todo', completedAt: null, snoozedUntil: null, checklist: (t.checklist || []).map((c) => ({ ...c, done: false })), updatedAt: now };
+  S.tasks.set(copyId, copy);
+  persist({ tasks: { put: [copy] } });
+  mutate(moved, { kind: 'action', action: 'done', copyId, occurrence: t.dueAt });
+  toast(`Done · next ${fmtDateTime(Date.parse(next), nowMs())}`, { timeout: 6000, action: { label: 'Undo', fn: () => {
+    if (!S.active) return;
+    S.tasks.delete(copyId);
+    persist({ tasks: { remove: [copyId] } });
+    const cur = S.tasks.get(t.id) || moved;
+    mutate({ ...cur, dueAt: t.dueAt, status: t.status, checklist: t.checklist, updatedAt: nowIso() }, { kind: 'action', action: 'undo-done', copyId });
+  } } });
+}
+
+/**
+ * The repeat picker (New task sheet and the task's Repeat sheet): off, quick choices, or custom
+ * (every N hours/days/weeks/months/years, weekdays for weekly, optional end date). Calls onChange(rule|null).
+ */
+function repeatPicker(initial, getDue, onChange) {
+  let rule = initial || null;
+  let custom = !!rule && !presetRules(getDue()).some((p) => sameRule(p.rule, rule));
+  const box = h('div', { class: 'stack repeat-picker' });
+  const set = (r) => { rule = r; onChange(rule); draw(); };
+  const UNITS = [['hourly', 'hours'], ['daily', 'days'], ['weekly', 'weeks'], ['monthly', 'months'], ['yearly', 'years']];
+  const draw = () => {
+    const presets = presetRules(getDue());
+    const chips = h('div', { class: 'chip-row', role: 'radiogroup', 'aria-label': 'Repeat' },
+      h('button', { type: 'button', class: 'chip', role: 'radio', 'aria-checked': String(!rule), 'aria-pressed': String(!rule), onclick: () => { custom = false; set(null); } }, 'Does not repeat'),
+      presets.map((p) => {
+        const on = !custom && sameRule(p.rule, rule);
+        return h('button', { type: 'button', class: 'chip', role: 'radio', 'aria-checked': String(on), 'aria-pressed': String(on), onclick: () => { custom = false; set(p.rule); } }, p.label);
+      }),
+      h('button', { type: 'button', class: 'chip', role: 'radio', id: 'repeat-custom', 'aria-checked': String(custom), 'aria-pressed': String(custom),
+        onclick: () => { custom = true; set(rule || { freq: 'weekly', interval: 1, days: [1, 2, 3, 4, 5] }); } }, icon('sliders-horizontal', 'xs'), 'Custom'));
+    let editor = null;
+    if (custom && rule) {
+      const num = h('input', { class: 'input num-input', type: 'number', id: 'repeat-n', min: '1', max: rule.freq === 'hourly' ? '24' : '366', inputmode: 'numeric', 'aria-label': 'Repeat every' });
+      num.value = String(rule.interval);
+      num.addEventListener('change', () => {
+        const n = Math.max(1, Math.min(rule.freq === 'hourly' ? 24 : 366, Math.round(Number(num.value) || 1)));
+        set({ ...rule, interval: n });
+      });
+      const unit = h('select', { class: 'input', id: 'repeat-unit', 'aria-label': 'Unit' }, UNITS.map(([v, l]) => h('option', { value: v, selected: rule.freq === v }, l)));
+      unit.addEventListener('change', () => {
+        const freq = unit.value;
+        const due = getDue();
+        const wd = due ? new Date(Date.parse(due) + 330 * 60_000).getUTCDay() : 1;
+        const { days: _d, ...rest } = rule;
+        set({ ...rest, freq, interval: freq === 'hourly' ? Math.min(rule.interval, 24) : rule.interval, ...(freq === 'weekly' && { days: rule.days || [wd] }) });
+      });
+      const days = rule.freq === 'weekly' && h('div', { class: 'day-row', role: 'group', 'aria-label': 'On these days' },
+        [1, 2, 3, 4, 5, 6, 0].map((d) => {
+          const on = (rule.days || []).includes(d);
+          return h('button', { type: 'button', class: 'day-btn', 'aria-pressed': String(on), 'aria-label': DAY_NAMES[d], onclick: () => {
+            const cur = new Set(rule.days || []);
+            if (on) cur.delete(d); else cur.add(d);
+            if (cur.size) set({ ...rule, days: [...cur].sort((a, b) => a - b) });
+          } }, DAY_NAMES[d].slice(0, 1));
+        }));
+      const until = h('input', { class: 'input', type: 'date', id: 'repeat-until', 'aria-label': 'Ends on' });
+      if (rule.until) until.value = rule.until;
+      until.addEventListener('change', () => { const { until: _u, ...rest } = rule; set(until.value ? { ...rest, until: until.value } : rest); });
+      const ends = h('div', { class: 'seg', role: 'radiogroup', 'aria-label': 'Ends' },
+        h('button', { type: 'button', role: 'radio', 'aria-checked': String(!rule.until), onclick: () => { const { until: _u, ...rest } = rule; set(rest); } }, 'Never'),
+        h('button', { type: 'button', role: 'radio', 'aria-checked': String(!!rule.until), onclick: () => {
+          const due = getDue();
+          const d = new Date((due ? Date.parse(due) : Date.now()) + 330 * 60_000 + 30 * DAY_MS).toISOString().slice(0, 10);
+          set({ ...rule, until: rule.until || d });
+        } }, 'On a date'));
+      editor = h('div', { class: 'card card-pad stack repeat-custom' },
+        h('div', { class: 'row repeat-every' }, h('span', {}, 'Every'), num, unit),
+        days,
+        h('div', { class: 'field' }, h('span', { class: 'field-label' }, 'Ends'), ends, rule.until && until));
+    }
+    fill(box, chips, editor, rule && h('p', { class: 'small muted', id: 'repeat-summary' }, icon('repeat', 'xs'), ` ${repeatLabel(rule)}${getDue() ? `, at ${fmtTime(Date.parse(getDue()))}` : ''}. A done copy is kept each time; a missed one moves on by itself.`));
+  };
+  draw();
+  return { el: box, redraw: draw };
+}
+
+function repeatSheet(id) {
+  const t = S.tasks.get(id);
+  if (!t || !canEditTask(t)) return;
+  let rule = t.repeat || null;
+  const due = t.dueAt || soonIso();
+  const content = h('div', {});
+  const close = openSheet(content, { label: 'Repeat', keepOpen: true });
+  const picker = repeatPicker(rule, () => due, (r) => { rule = r; });
+  content.append(...sheetHead('Repeat', t.dueAt ? `From ${fmtDateTime(Date.parse(t.dueAt), nowMs())}` : `No due time yet: it will start ${fmtDateTime(Date.parse(due), nowMs())}`),
+    h('div', { class: 'sheet-body' }, picker.el),
+    h('div', { class: 'sheet-actions' }, h('button', { type: 'button', class: 'btn text', onclick: close }, 'Cancel'),
+      h('button', { type: 'button', class: 'btn', id: 'repeat-save', onclick: () => {
+        close();
+        if (sameRule(rule, t.repeat)) return;
+        editTask(id, { repeat: rule, ...(rule && !t.dueAt && { dueAt: due }) });
+        toast(rule ? `Repeats: ${repeatLabel(rule)}` : 'No longer repeats');
+      } }, 'Save')));
 }
 function snoozeTo(id, minutes) {
   actOn(id, 'snooze', minutes);
@@ -586,7 +696,8 @@ function newTaskSheet(opts) {
   if (S.ownerId === null || !canEditOwner(S.ownerId)) return;
   if (!opts || opts instanceof Event) opts = {};
   const voice = opts.voice || null;
-  const st = { due: opts.dueIso ? { key: 'pick', iso: opts.dueIso } : null, priority: opts.priority || 'medium', assignees: [], picking: false };
+  const st = { due: opts.dueIso ? { key: 'pick', iso: opts.dueIso } : null, priority: opts.priority || 'medium', assignees: [], picking: false, repeat: null };
+  let repeatPick = null; // the repeat picker (made below; draw() refreshes it when the due time changes)
   const content = h('div', {});
   const close = openSheet(content, { label: 'New task', keepOpen: true });
   const privIn = h('input', { id: 'nt-private', class: 'switch', type: 'checkbox', role: 'switch', 'aria-label': 'Private task' });
@@ -611,7 +722,13 @@ function newTaskSheet(opts) {
     fill(prioRow, PRIO.slice().reverse().map(([p, l]) => h('button', { type: 'button', class: 'chip', role: 'radio', 'aria-checked': String(st.priority === p), 'aria-pressed': String(st.priority === p),
       onclick: () => { st.priority = p; draw(); } }, icon('flag', `p-${p}-c`), l)));
     addBtn.disabled = !title.value.trim();
+    if (repeatPick) { if (!st.due) st.repeat = null; repeatPick.redraw(); }
   };
+  // repeat: needs a due time, so choosing one without a date starts it soon (shown, and editable above)
+  repeatPick = repeatPicker(null, () => (st.due ? st.due.iso : null), (r) => {
+    st.repeat = r;
+    if (r && !st.due) { st.due = { key: 'pick', iso: soonIso() }; draw(); repeatPick.redraw(); }
+  });
   // share with team members: chips for who is chosen, and an inline list (a second sheet would replace this one)
   const shareBox = h('div', { class: 'stack' });
   const drawShare = () => {
@@ -643,7 +760,7 @@ function newTaskSheet(opts) {
   const submit = () => {
     const text = title.value.trim();
     if (!text) return;
-    createTask({ title: text, dueAt: st.due ? st.due.iso : null, priority: st.priority, notes: notesIn.value.trim(), assignees: st.assignees, isPrivate: privIn.checked });
+    createTask({ title: text, dueAt: st.due ? st.due.iso : null, priority: st.priority, notes: notesIn.value.trim(), assignees: st.assignees, isPrivate: privIn.checked, repeat: st.due ? st.repeat : null });
     close();
     toast(st.due ? `Task added · due ${fmtDateTime(Date.parse(st.due.iso), nowMs())}` : 'Task added');
   };
@@ -661,6 +778,7 @@ function newTaskSheet(opts) {
       notesIn,
       h('div', { class: 'stack' }, h('span', { class: 'field-label' }, 'Due'), dueRow, inlinePick),
       h('div', { class: 'stack' }, h('span', { class: 'field-label' }, 'Priority'), prioRow),
+      h('div', { class: 'stack' }, h('span', { class: 'field-label' }, 'Repeat'), repeatPick.el),
       (S.meta.team || []).some((p) => p.id !== S.ownerId) && h('div', { class: 'stack' }, h('span', { class: 'field-label' }, 'Share with'), shareBox),
       canSetPrivate(S.ownerId) && h('label', { class: 'setting', for: 'nt-private' }, h('span', { class: 'icon-chip' }, icon('lock', 'sm')),
         h('span', { class: 'li-body' }, h('span', { class: 'li-head' }, 'Private'), privSub), privIn)),
@@ -1485,6 +1603,7 @@ function taskRow(t) {
     t.dueAt && done && h('span', { class: 'meta' }, icon('check'), `Done ${t.completedAt ? fmtDateTime(Date.parse(t.completedAt), now) : ''}`.trim()),
     isSnoozed(t, now) && h('span', { class: 'meta' }, icon('alarm-clock'), `Snoozed · ${fmtTime(Date.parse(t.snoozedUntil))}`),
     prog && h('span', { class: 'meta' }, icon('list-checks'), `${prog.done}/${prog.total}`),
+    t.repeat && h('span', { class: 'meta' }, icon('repeat'), repeatLabel(t.repeat)),
     t.private && h('span', { class: 'meta' }, icon('lock'), 'Private'),
     shared && h('span', { class: 'meta' }, icon('users'), `with ${firstName(personLite(others[0]).name)}${others.length > 1 ? ` +${others.length - 1}` : ''}`),
     (t.priority === 'high' || t.priority === 'urgent') && h('span', { class: 'meta' }, icon('flag', `p-${t.priority}-c`), cap(t.priority)),
@@ -1565,6 +1684,7 @@ function renderTask(id) {
   refs.prioVal = h('span', { class: 'li-val' });
   refs.prioIcon = h('span', {});
   refs.snoozeVal = h('span', { class: 'li-val' });
+  refs.repeatVal = h('span', { class: 'li-val' });
   refs.peopleLead = h('span', { class: 'avatar-stack' });
   refs.peopleVal = h('span', { class: 'li-val' });
   refs.privIn = h('input', { id: 'task-private', class: 'switch', type: 'checkbox', role: 'switch', 'aria-label': 'Private task', disabled: !editable || !canSetPrivate(t.ownerPersonId),
@@ -1608,10 +1728,13 @@ function renderTask(id) {
     h('div', { class: 'page-head' }, backBtn, h('span', { class: 'spacer' }), refs.save, more),
     h('div', { class: 'detail-body' },
       !editable && h('div', { class: 'callout info' }, icon('eye'), h('span', {}, 'View only. You can read this task but not change it.')),
+      t.repeatOf && h('div', { class: 'callout info' }, icon('repeat'), h('span', {}, 'A completed occurrence of a repeating task. ',
+        S.tasks.has(t.repeatOf) && h('a', { href: '#/t/' + encodeURIComponent(t.repeatOf) }, 'Open the repeating task'))),
       title,
       h('div', { class: 'seg', role: 'radiogroup', 'aria-label': 'Status' }, refs.status),
       h('div', { class: 'card prop-list' },
-        prop(icon('calendar'), 'Due', refs.dueVal, () => dueSheet(S.tasks.get(id).dueAt, (iso) => editTask(id, { dueAt: iso }))),
+        prop(icon('calendar'), 'Due', refs.dueVal, () => dueSheet(S.tasks.get(id).dueAt, (iso) => editTask(id, { dueAt: iso, ...(iso === null && { repeat: null }) }))),
+        !t.repeatOf && prop(icon('repeat'), 'Repeat', refs.repeatVal, () => repeatSheet(id)),
         prop(refs.prioIcon, 'Priority', refs.prioVal, () => prioritySheet(S.tasks.get(id).priority, (p) => editTask(id, { priority: p }))),
         prop(icon('alarm-clock'), 'Snooze', refs.snoozeVal, () => snoozeSheet(id)),
         prop(refs.peopleLead, 'People', refs.peopleVal, () => peopleSheet(id)),
@@ -1739,6 +1862,7 @@ function refreshTaskPage(id, force) {
     refs.dueVal.classList.toggle('overdue', ms < now && t.status !== 'done');
   } else { refs.dueVal.textContent = 'No due date · no nudges'; refs.dueVal.classList.remove('overdue'); }
   refs.prioVal.textContent = cap(t.priority);
+  if (refs.repeatVal) refs.repeatVal.textContent = t.repeat ? repeatLabel(t.repeat) : 'Does not repeat';
   if (refs.prioIcon.dataset.p !== t.priority) { refs.prioIcon.dataset.p = t.priority; clear(refs.prioIcon).append(icon('flag', `p-${t.priority}-c`)); }
   const snoozed = isSnoozed(t, now);
   refs.snoozeVal.textContent = snoozed ? `Until ${fmtDateTime(Date.parse(t.snoozedUntil), now)}` : t.status === 'done' ? 'Completed' : 'Not snoozed';
@@ -1775,9 +1899,16 @@ function updateTaskPageState(id) {
 const ACTIVITY = {
   create: ['plus', 'Created'], done: ['circle-check-big', 'Marked done'], reopen: ['rotate-ccw', 'Reopened'], snooze: ['alarm-clock', 'Snoozed'],
   unsnooze: ['bell', 'Snooze cleared'], delete: ['trash-2', 'Deleted'], undelete: ['rotate-ccw', 'Restored'], update: ['pencil', 'Edited'],
+  repeat_done: ['circle-check-big', 'Done'], repeat_skip: ['repeat', 'Missed'], repeat_undo: ['rotate-ccw', 'Done undone'],
 };
 function activityText(a) {
   const d = a.details || {};
+  const when = (iso) => fmtDateTime(Date.parse(iso), nowMs());
+  if (a.action === 'repeat_done') return d.next ? `Done for ${when(d.occurrence)} · next ${when(d.next)}` : `Done for ${when(d.occurrence)}`;
+  if (a.action === 'repeat_skip') return `Missed ${when(d.missed)} · moved to ${when(d.next)}`;
+  if (a.action === 'repeat_undo') return `Done undone · back to ${when(d.occurrence)}`;
+  if (a.action === 'done' && d.fromRepeat) return `Done (repeating task, ${when(d.occurrence)})`;
+  if (a.action === 'update' && d.changes && d.changes.repeat && (d.fields || []).length === 1) return d.changes.repeat.to ? `Repeats: ${repeatLabel(d.changes.repeat.to)}` : 'Stopped repeating';
   if (a.action === 'update' && d.assignees && (d.fields || []).length === 1) {
     const names = (ids) => ids.map((i) => firstName(personLite(i).name)).join(', ');
     return [d.assignees.added.length && `Added ${names(d.assignees.added)}`, d.assignees.removed.length && `Removed ${names(d.assignees.removed)}`].filter(Boolean).join(' · ');

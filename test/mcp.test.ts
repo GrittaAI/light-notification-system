@@ -261,6 +261,21 @@ describe('MCP connector: tools', () => {
     expect((await tool(a.access, 'get_task', { task_id: bobTask })).isError).toBe(true);
   });
 
+  it('repeating tasks through the tools: weekdays rule, done moves to the next date', async () => {
+    const { connect, tool } = await setup();
+    const c = await connect();
+    const r = await tool(c.access, 'create_task', { title: 'Standup', due: '2026-11-16T09:00', repeat: { freq: 'weekly', days: ['mon', 'tue', 'wed', 'thu', 'fri'] } });
+    expect(r.isError).toBe(false);
+    expect(r.data.created.repeats).toBe('Weekdays');
+    const d = await tool(c.access, 'complete_task', { task_id: r.data.created.id });
+    expect(d.data.task).toMatchObject({ status: 'todo', dueAt: '2026-11-17T03:30:00.000Z' });
+    const done = await tool(c.access, 'list_tasks', { status: 'done' });
+    expect(done.data.tasks[0]).toMatchObject({ title: 'Standup', completedOccurrenceOf: r.data.created.id });
+    const off = await tool(c.access, 'update_task', { task_id: r.data.created.id, repeat: null });
+    expect(off.data.updated.repeats).toBeUndefined();
+    expect((await tool(c.access, 'create_task', { title: 'x', repeat: { freq: 'daily' } })).isError).toBe(true); // needs a due time
+  });
+
   it('nudge settings and preview go through the same rules', async () => {
     const { connect, tool } = await setup();
     const c = await connect();
