@@ -182,7 +182,9 @@ CREATE TABLE IF NOT EXISTS tasks (
   deleted_at          TEXT,
   private             INTEGER NOT NULL DEFAULT 0, -- 1: only the owner, people on the task and the superadmin see it
   repeat              TEXT,               -- JSON repeat rule (src/tasks/repeat.ts) or NULL; needs due_at
-  repeat_of           TEXT                -- on the done copy of one occurrence: the repeating task's id
+  repeat_of           TEXT,               -- on the done copy of one occurrence: the repeating task's id
+  notify_target       TEXT,               -- where this task's nudges go: NULL = each person's own setting, 'group', 'dm'
+  notify_group_id     TEXT                -- the WhatsApp group when notify_target = 'group'
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_owner_status ON tasks (owner_person_id, status);
 CREATE INDEX IF NOT EXISTS idx_tasks_due ON tasks (due_at);
@@ -326,6 +328,9 @@ function addMissingColumns(db: DB): void {
     // Repeating tasks: the rule, and on each done copy the task it came from.
     if (!hasColumn(db, 'tasks', 'repeat')) db.exec(`ALTER TABLE tasks ADD COLUMN repeat TEXT`);
     if (!hasColumn(db, 'tasks', 'repeat_of')) db.exec(`ALTER TABLE tasks ADD COLUMN repeat_of TEXT`);
+    // Per-task nudge destination (NULL = each person's My nudges setting).
+    if (!hasColumn(db, 'tasks', 'notify_target')) db.exec(`ALTER TABLE tasks ADD COLUMN notify_target TEXT`);
+    if (!hasColumn(db, 'tasks', 'notify_group_id')) db.exec(`ALTER TABLE tasks ADD COLUMN notify_group_id TEXT`);
     // Which product issued the session: a reminders-console session is never valid in Nudge and vice versa.
     if (!hasColumn(db, 'admin_sessions', 'product')) {
       db.exec(`ALTER TABLE admin_sessions ADD COLUMN product TEXT NOT NULL DEFAULT 'reminders'`);

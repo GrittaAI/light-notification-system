@@ -7,12 +7,12 @@ const ist = (m: number, d: number, h: number, mi = 0, y = 2026) => new Date(Date
 const p = (text: string) => parseVoiceTask(text, NOW);
 
 describe('voice parser: the examples from the brief', () => {
-  it('"Get a demo for margin sales at 9:30 pm tomorrow"', () => {
-    expect(p('Get a demo for margin sales at 9:30 pm tomorrow')).toEqual({ title: 'Get a demo for margin sales', dueIso: ist(11, 19, 21, 30), priority: null, understood: true, past: false });
+  it('"Get a demo for Gritta AI at 9:30 pm tomorrow"', () => {
+    expect(p('Get a demo for Gritta AI at 9:30 pm tomorrow')).toEqual({ title: 'Get a demo for Gritta AI', dueIso: ist(11, 19, 21, 30), priority: null, understood: true, past: false });
   });
   it('"... on 13th" is the next 13th (December, since 13 Nov has passed), 9 AM', () => {
-    expect(p('Get a demo for margin sales on 13th')).toMatchObject({ title: 'Get a demo for margin sales', dueIso: ist(12, 13, 9) });
-    expect(p('Get a demo for margin sales on 13th at 9:30 pm')).toMatchObject({ title: 'Get a demo for margin sales', dueIso: ist(12, 13, 21, 30) });
+    expect(p('Get a demo for Gritta AI on 13th')).toMatchObject({ title: 'Get a demo for Gritta AI', dueIso: ist(12, 13, 9) });
+    expect(p('Get a demo for Gritta AI on 13th at 9:30 pm')).toMatchObject({ title: 'Get a demo for Gritta AI', dueIso: ist(12, 13, 21, 30) });
   });
 });
 
@@ -56,8 +56,8 @@ describe('voice parser: English', () => {
 
 describe('voice parser: Hinglish', () => {
   const cases: [string, string, string][] = [
-    ['kal shaam 9:30 baje margin sales ka demo', 'Margin sales ka demo', ist(11, 19, 21, 30)],
-    ['Margin sales demo kal subah 10 baje', 'Margin sales demo', ist(11, 19, 10)],
+    ['kal shaam 9:30 baje Gritta AI ka demo', 'Gritta AI ka demo', ist(11, 19, 21, 30)],
+    ['Gritta AI demo kal subah 10 baje', 'Gritta AI demo', ist(11, 19, 10)],
     ['aaj raat 9 baje mummy ko call', 'Mummy ko call', ist(11, 18, 21)],
     ['parso dopahar 2 baje bank jana hai', 'Bank jana', ist(11, 20, 14)],
     ['saade 4 baje meeting', 'Meeting', ist(11, 18, 16, 30)],

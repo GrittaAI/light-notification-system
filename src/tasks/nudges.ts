@@ -6,7 +6,7 @@ import { logger } from '../logger.js';
 import { type PersonDbRow, type PersonRow, toPerson } from '../people.js';
 import type { WhatsApp } from '../whatsapp.js';
 import { getTaskSettings, type TaskSettings } from './settings.js';
-import { advanceMissedRepeats, getTask, type TaskDbRow, type TaskRow, toTask } from './store.js';
+import { advanceMissedRepeats, getTask, type TaskDbRow, type TaskRow, toTask, withAssignees } from './store.js';
 
 const log = logger.child({ module: 'task-nudges' });
 
@@ -161,18 +161,65 @@ export function computeDigests(
     const ahead = new Date(now.getTime() + settings.mergeAheadMinutes * 60_000);
     const listed = (settings.mergeAheadMinutes > 0 ? mine.filter((t) => isNudgeable(t, ahead, es.leadMinutes)) : nudgeable)
       .sort((a, b) => Date.parse(a.dueAt!) - Date.parse(b.dueAt!) || a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
-    const resolved = targetFor(p, settings);
-    if ('skip' in resolved) {
-      onSkip?.(p.id, resolved.skip);
-      continue;
+    // tasks set to "Personal" go to this person's direct messages; the rest follow their own setting
+    // (one message when both end up in the same chat)
+    const own = targetFor(p, settings);
+    const dm = dmTargetFor(p);
+    const buckets = new Map<string, { resolved: { target: DigestTarget; who: string }; tasks: TaskRow[] }>();
+    for (const t of listed) {
+      const r = t.notifyTarget === 'dm' ? dm : own;
+      if ('skip' in r) { onSkip?.(p.id, r.skip); continue; }
+      const key = r.target.chatId;
+      (buckets.get(key) ?? buckets.set(key, { resolved: r, tasks: [] }).get(key)!).tasks.push(t);
     }
+    for (const { resolved, tasks } of buckets.values()) {
+      out.push({
+        ownerId: p.id,
+        taskIds: tasks.map((t) => t.id),
+        newTaskIds: tasks.filter((t) => t.firstAlertSentAt === null).map((t) => t.id),
+        target: resolved.target,
+        message: buildMessage(tasks, now, resolved.who),
+        repeatMinutes: es.repeatMinutes,
+      });
+    }
+  }
+  return out;
+}
+
+/** A direct message to this person (for tasks set to "Personal"). */
+export function dmTargetFor(p: PersonRow): { target: DigestTarget; who: string } | { skip: string } {
+  return p.whatsapp ? { target: { type: 'dm', chatId: `${p.whatsapp}@c.us`, mentions: [] }, who: '' } : { skip: 'no whatsapp number for a direct message' };
+}
+
+export interface GroupNudge {
+  taskId: string;
+  ownerId: number;
+  isNew: boolean;
+  target: DigestTarget;
+  message: string;
+}
+
+/**
+ * Pure: nudges for tasks set to "a group": one message per task in that group, tagging the owner and everyone on the
+ * task who has a WhatsApp number. Timing follows the owner (their lead, repeat and quiet hours, else the team's);
+ * the alert state is the task row's (first_alert_sent_at, last_notified_at + repeat).
+ */
+export function computeGroupNudges(now: Date, tasks: readonly TaskRow[], peopleById: ReadonlyMap<number, PersonRow>, settings: DigestSettings): GroupNudge[] {
+  const out: GroupNudge[] = [];
+  for (const t of tasks) {
+    if (t.notifyTarget !== 'group' || !t.notifyGroupId) continue;
+    const owner = peopleById.get(t.ownerPersonId);
+    if (!owner || !owner.active) continue;
+    const es = effectiveSettings(owner, settings);
+    if (inQuietHours(now, es.quietHours) || !isNudgeable(t, now, es.leadMinutes)) continue;
+    const isNew = t.firstAlertSentAt === null;
+    const repeatDue = t.lastNotifiedAt !== null && Date.parse(t.lastNotifiedAt) + es.repeatMinutes * 60_000 <= now.getTime();
+    if (!isNew && !repeatDue) continue;
+    const numbers = [...new Set([t.ownerPersonId, ...t.assignees].map((id) => peopleById.get(id)).filter((p) => p && p.active && p.whatsapp).map((p) => p!.whatsapp!))];
     out.push({
-      ownerId: p.id,
-      taskIds: listed.map((t) => t.id),
-      newTaskIds: listed.filter((t) => t.firstAlertSentAt === null).map((t) => t.id),
-      target: resolved.target,
-      message: buildMessage(listed, now, resolved.who),
-      repeatMinutes: es.repeatMinutes,
+      taskId: t.id, ownerId: t.ownerPersonId, isNew,
+      target: { type: 'group', chatId: t.notifyGroupId, mentions: numbers },
+      message: buildMessage([t], now, numbers.map((n) => `@${n}`).join(' ')),
     });
   }
   return out;
@@ -252,7 +299,8 @@ export async function runTaskNudges(db: DB, deps: NudgeDeps, now: Date = new Dat
     const rows = db
       .prepare(
         `SELECT t.* FROM tasks t JOIN people p ON p.id = t.owner_person_id
-         WHERE p.active = 1 AND t.deleted_at IS NULL AND t.status != 'done' AND t.due_at IS NOT NULL`,
+         WHERE p.active = 1 AND t.deleted_at IS NULL AND t.status != 'done' AND t.due_at IS NOT NULL
+           AND (t.notify_target IS NULL OR t.notify_target != 'group')`,
       )
       .all() as TaskDbRow[];
     for (const r of rows) {
@@ -264,7 +312,8 @@ export async function runTaskNudges(db: DB, deps: NudgeDeps, now: Date = new Dat
       .prepare(
         `SELECT t.*, a.person_id AS a_person, a.first_alert_sent_at AS a_first, a.last_notified_at AS a_last
          FROM task_assignees a JOIN tasks t ON t.id = a.task_id JOIN people p ON p.id = a.person_id
-         WHERE p.active = 1 AND t.deleted_at IS NULL AND t.status != 'done' AND t.due_at IS NOT NULL`,
+         WHERE p.active = 1 AND t.deleted_at IS NULL AND t.status != 'done' AND t.due_at IS NOT NULL
+           AND (t.notify_target IS NULL OR t.notify_target != 'group')`,
       )
       .all() as (TaskDbRow & { a_person: number; a_first: string | null; a_last: string | null })[];
     for (const r of shared) {
@@ -320,6 +369,36 @@ export async function runTaskNudges(db: DB, deps: NudgeDeps, now: Date = new Dat
         result.failed++;
         result.ok = false;
         log.error('task digest sent but state write failed', { ownerId: d.ownerId, err });
+      }
+    }
+    // tasks announced in a group: one message per task, tagging everyone on it (nobody gets these personally)
+    const groupRows = db.prepare(
+      `SELECT t.* FROM tasks t JOIN people p ON p.id = t.owner_person_id
+       WHERE p.active = 1 AND t.notify_target = 'group' AND t.deleted_at IS NULL AND t.status != 'done' AND t.due_at IS NOT NULL`,
+    ).all() as TaskDbRow[];
+    const allPeople = new Map((db.prepare(`SELECT * FROM people`).all() as PersonDbRow[]).map((r) => [r.id, toPerson(r)]));
+    for (const g of computeGroupNudges(now, withAssignees(db, groupRows.map(toTask)), allPeople, settings)) {
+      result.digests++;
+      try {
+        await deps.whatsapp.sendGroupMessage(g.target.chatId, g.message, g.target.mentions);
+      } catch (err) {
+        result.failed++;
+        result.ok = false;
+        log.error('group task nudge send failed; will retry next run', { taskId: g.taskId, err });
+        continue;
+      }
+      try {
+        db.transaction(() => {
+          db.prepare(`UPDATE tasks SET first_alert_sent_at = COALESCE(first_alert_sent_at, ?), last_notified_at = ? WHERE id = ?`).run(nowIso, nowIso, g.taskId);
+          db.prepare(`INSERT INTO task_digests (owner_person_id, sent_at, target, task_ids) VALUES (?, ?, ?, ?)`)
+            .run(g.ownerId, nowIso, g.target.chatId, JSON.stringify([g.taskId]));
+        })();
+        result.sent++;
+        log.info('group task nudge sent', { taskId: g.taskId, tagged: g.target.mentions.length });
+      } catch (err) {
+        result.failed++;
+        result.ok = false;
+        log.error('group task nudge sent but state write failed', { taskId: g.taskId, err });
       }
     }
   } catch (err) {

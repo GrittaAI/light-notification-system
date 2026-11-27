@@ -70,7 +70,7 @@ export function systemPrompt(tidy = true): string {
     tidy
       ? '"umm remind me to like send the the invoice to acme corp on 13th" -> {"title":"Send the invoice to Acme Corp","when":"on 13th","priority":null}\n'
         + '"kal shaam 6 baje client ko call karna hai zaruri" -> {"title":"Client ko call karna","when":"tomorrow at 6 pm","priority":"high"} (Hinglish stays Hinglish; kal = tomorrow)'
-      : '"Get a demo for margin sales on 13th" -> {"title":"Get a demo for margin sales","when":"on 13th","priority":null}',
+      : '"Get a demo for Gritta AI on 13th" -> {"title":"Get a demo for Gritta AI","when":"on 13th","priority":null}',
     '"remind me to call Ravi in 2 hours, it is important" -> {"title":"Call Ravi","when":"in 2 hours","priority":"high"}',
   ].join('\n');
 }

@@ -16,7 +16,8 @@ interface Owner extends Person { level: 'view' | 'edit' }
 interface Task {
   id: string; ownerPersonId: number; title: string; notes: string; status: 'todo' | 'in_progress' | 'done'; priority: string;
   dueAt: string | null; checklist: { id: string; text: string; done: boolean }[]; snoozedUntil: string | null; completedAt: string | null;
-  assignees: number[]; private: boolean; images: { id: string }[]; repeat: RepeatRule | null; repeatOf: string | null; version: number; deleted: boolean; createdAt: string; updatedAt: string;
+  assignees: number[]; private: boolean; images: { id: string }[]; repeat: RepeatRule | null;
+  notifyTarget: 'group' | 'dm' | null; notifyGroupId: string | null; repeatOf: string | null; version: number; deleted: boolean; createdAt: string; updatedAt: string;
 }
 
 /** A tool-level failure: shown to the model as an error result (isError), never a protocol error. */
@@ -42,6 +43,9 @@ export function parseDue(raw: string): string {
 }
 
 const PRIORITY = z.enum(['low', 'medium', 'high', 'urgent']);
+const NOTIFY = z.enum(['default', 'personal', 'group']).describe('Where this task\'s WhatsApp nudges go: default = each person\'s own setting; personal = a direct message to each person on it; group = one message in group_id tagging everyone on it (nobody gets it personally)');
+const notifyBody = (a: { notify?: 'default' | 'personal' | 'group'; group_id?: string }) => (a.notify === undefined ? {}
+  : { notifyTarget: a.notify === 'personal' ? 'dm' : a.notify, notifyGroupId: a.notify === 'group' ? a.group_id ?? null : null });
 const DAY_IDX: Record<string, number> = { sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6 };
 const REPEAT = z.object({
   freq: z.enum(['hourly', 'daily', 'weekly', 'monthly', 'yearly']),
@@ -138,6 +142,7 @@ export function createNudgeMcpServer(api: Api, user: SessionUser, opts: { appNam
       ...(t.assignees.length && { sharedWith: t.assignees.map((id) => nameOf(id, p)) }),
       ...(t.private && { private: true }),
       ...(t.repeat && { repeats: repeatLabel(t.repeat) }),
+      ...(t.notifyTarget && { nudgesGoTo: t.notifyTarget === 'dm' ? 'personal' : `group ${t.notifyGroupId}` }),
       ...(t.repeatOf && { completedOccurrenceOf: t.repeatOf }),
       ...(t.images?.length && { photos: t.images.length }),
       ...(t.deleted && { deleted: true }),
@@ -248,6 +253,8 @@ export function createNudgeMcpServer(api: Api, user: SessionUser, opts: { appNam
       private: z.boolean().optional().describe('Only the owner, people on it and the superadmin can see it; nudges hide the title. Only for your own list.'),
       checklist: z.array(z.string().min(1).max(300)).max(100).optional().describe('Checklist steps'),
       repeat: REPEAT.optional(),
+      notify: NOTIFY.optional(),
+      group_id: z.string().optional().describe('With notify = group: the group id from list_whatsapp_groups'),
     }),
   }, run(async (a) => {
     const owner = a.list !== undefined ? (await resolvePerson(a.list, 'lists')).id : user.personId;
@@ -259,6 +266,7 @@ export function createNudgeMcpServer(api: Api, user: SessionUser, opts: { appNam
       ...(a.private !== undefined && { private: a.private }),
       ...(a.checklist && { checklist: checklistFrom(a.checklist) }),
       ...(a.repeat && { repeat: toRule(a.repeat) }),
+      ...notifyBody(a),
     };
     const t = await call<Task>('PUT', `/api/app/tasks/${crypto.randomUUID()}`, body);
     const past = t.dueAt && Date.parse(t.dueAt) < opts.now().getTime();
@@ -281,6 +289,8 @@ export function createNudgeMcpServer(api: Api, user: SessionUser, opts: { appNam
       private: z.boolean().optional(),
       checklist: z.array(z.union([z.string().min(1).max(300), z.object({ text: z.string().min(1).max(300), done: z.boolean().optional() })])).max(100).optional(),
       repeat: REPEAT.nullable().optional().describe('A new repeat rule, or null to stop repeating'),
+      notify: NOTIFY.optional(),
+      group_id: z.string().optional().describe('With notify = group: the group id from list_whatsapp_groups'),
     }),
   }, run(async (a) => {
     for (let attempt = 0; ; attempt++) {
@@ -299,6 +309,9 @@ export function createNudgeMcpServer(api: Api, user: SessionUser, opts: { appNam
         assignees: a.share_with ? await peopleIds(a.share_with) : base.assignees,
         private: a.private ?? base.private,
         repeat: a.repeat === undefined ? base.repeat : a.repeat === null ? null : toRule(a.repeat),
+        ...(a.notify === undefined
+          ? { notifyTarget: base.notifyTarget ?? 'default', notifyGroupId: base.notifyGroupId }
+          : notifyBody(a)),
         baseVersion: base.version,
       };
       const res = await call<Task & { error?: string }>('PUT', `/api/app/tasks/${t.id}`, body);

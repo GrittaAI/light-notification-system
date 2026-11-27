@@ -235,9 +235,9 @@ function afterLocalWrite(taskId, { list = 'now' } = {}) {
   updateTaskPageState(taskId);
   scheduleSync();
 }
-function createTask({ title, dueAt, priority, notes, assignees, isPrivate, repeat }) {
+function createTask({ title, dueAt, priority, notes, assignees, isPrivate, repeat, notifyTarget, notifyGroupId }) {
   if (!S.active) return undefined;
-  const t = newTask({ id: crypto.randomUUID(), ownerPersonId: S.ownerId, title, dueAt, priority, notes, assignees, isPrivate: isPrivate && canSetPrivate(S.ownerId), repeat: repeat || null, createdBy: S.me.email }, nowIso());
+  const t = newTask({ id: crypto.randomUUID(), ownerPersonId: S.ownerId, title, dueAt, priority, notes, assignees, isPrivate: isPrivate && canSetPrivate(S.ownerId), repeat: repeat || null, notifyTarget: notifyTarget || null, notifyGroupId: notifyGroupId || null, createdBy: S.me.email }, nowIso());
   mutate(t, { kind: 'put', body: putBody(t), baseVersion: null, isCreate: true });
   return t;
 }
@@ -409,6 +409,80 @@ function markRepeatDone(t) {
     const cur = S.tasks.get(t.id) || moved;
     mutate({ ...cur, dueAt: t.dueAt, status: t.status, checklist: t.checklist, updatedAt: nowIso() }, { kind: 'action', action: 'undo-done', copyId });
   } } });
+}
+
+// ---------- where a task's nudges go ----------
+/** WhatsApp groups for the per-task choice (kept on the device for names offline). */
+async function loadGroupsCached(refresh) {
+  try {
+    const g = await api('GET', '/api/app/groups' + (refresh ? '?refresh=1' : ''));
+    S.meta.groups = g;
+    persist({ meta: { groups: g } });
+  } catch { /* offline or WhatsApp not ready: keep what we have */ }
+  return S.meta.groups || [];
+}
+const groupLabel = (id) => ((S.meta.groups || []).find((g) => g.id === id) || {}).name || 'a WhatsApp group';
+const notifyLabel = (t) => (t.notifyTarget === 'group' ? `Group: ${groupLabel(t.notifyGroupId)}`
+  : t.notifyTarget === 'dm' ? 'Personal message to each person' : 'Each person’s nudge settings');
+
+/**
+ * Where this task's nudges go: Default (each person's My nudges setting), Personal (a direct message to each person on
+ * the task) or a WhatsApp group (one message there tagging everyone on the task; nobody gets it personally).
+ * `onChange({ target, groupId })` with target null | 'dm' | 'group'.
+ */
+function notifyChooser(initial, onChange) {
+  let cur = { target: initial.target || null, groupId: initial.groupId || null };
+  let query = '';
+  let loading = false;
+  const box = h('div', { class: 'stack notify-chooser' });
+  const set = (v) => { cur = v; onChange(cur); draw(); };
+  const draw = () => {
+    const opt = (target, ic, head, sub) => listItem({ lead: icon(ic), head, sub,
+      trail: cur.target === target ? icon('circle-check-big', 'sm') : h('span', { class: 'pick-empty' }),
+      attrs: { role: 'radio', 'aria-checked': String(cur.target === target) },
+      onclick: () => { if (target === 'group') { set({ target: 'group', groupId: cur.groupId }); if (!(S.meta.groups || []).length) refresh(false); } else set({ target, groupId: null }); } });
+    const groups = (S.meta.groups || []).filter((g) => !query || g.name.toLowerCase().includes(query.toLowerCase()));
+    fill(box,
+      h('div', { class: 'list', role: 'radiogroup', 'aria-label': 'Where nudges go' },
+        opt(null, 'bell', 'Default', 'Each person’s own setting in My nudges'),
+        opt('dm', 'message-circle', 'Personal', 'A direct WhatsApp message to each person on the task'),
+        opt('group', 'users', 'A WhatsApp group', 'One message in the group, tagging everyone on the task')),
+      cur.target === 'group' && h('div', { class: 'card stack group-pick' },
+        h('label', { class: 'search' }, icon('search', 'sm'), h('input', { type: 'search', placeholder: 'Search groups', 'aria-label': 'Search groups', value: query,
+          oninput: (ev) => { query = ev.target.value; drawSoon(); } })),
+        loading && !groups.length ? h('p', { class: 'small muted card-pad' }, 'Loading groups…')
+          : !groups.length ? h('p', { class: 'small muted card-pad' }, S.online ? 'No WhatsApp groups found.' : 'Connect to the internet to load the groups.')
+            : h('div', { class: 'list group-list' }, groups.slice(0, 50).map((g) => listItem({ lead: icon('users', 'sm'), head: g.name,
+              trail: cur.groupId === g.id ? icon('check', 'sm') : null, attrs: { role: 'radio', 'aria-checked': String(cur.groupId === g.id) },
+              onclick: () => set({ target: 'group', groupId: g.id }) }))),
+        h('button', { type: 'button', class: 'link-btn small', onclick: () => refresh(true) }, icon('refresh-cw', 'xs'), ' Refresh the group list')));
+  };
+  let t = null;
+  const drawSoon = () => { clearTimeout(t); t = setTimeout(() => { const f = document.activeElement; draw(); if (f && f.type === 'search') { const i = box.querySelector('input[type=search]'); if (i) { i.focus(); i.setSelectionRange(i.value.length, i.value.length); } } }, 150); };
+  const refresh = async (force) => { loading = true; draw(); await loadGroupsCached(force); loading = false; draw(); };
+  draw();
+  if (cur.target === 'group') refresh(false);
+  return { el: box, get: () => cur };
+}
+
+function notifySheet(id) {
+  const t = S.tasks.get(id);
+  if (!t || !canEditTask(t)) return;
+  let pick = { target: t.notifyTarget || null, groupId: t.notifyGroupId || null };
+  const content = h('div', {});
+  const close = openSheet(content, { label: 'Where nudges go', keepOpen: true });
+  const err = h('p', { class: 'error-text', hidden: true });
+  const chooser = notifyChooser(pick, (v) => { pick = v; err.hidden = true; });
+  content.append(...sheetHead('Where nudges go', 'For this task only. Other tasks follow My nudges.'),
+    h('div', { class: 'sheet-body' }, chooser.el, err),
+    h('div', { class: 'sheet-actions' }, h('button', { type: 'button', class: 'btn text', onclick: close }, 'Cancel'),
+      h('button', { type: 'button', class: 'btn', id: 'notify-save', onclick: () => {
+        if (pick.target === 'group' && !pick.groupId) { err.textContent = 'Choose a group.'; err.hidden = false; return; }
+        close();
+        if (pick.target === (t.notifyTarget || null) && (pick.groupId || null) === (t.notifyGroupId || null)) return;
+        editTask(id, { notifyTarget: pick.target, notifyGroupId: pick.target === 'group' ? pick.groupId : null });
+        toast(pick.target === 'group' ? `Nudges go to ${groupLabel(pick.groupId)}` : pick.target === 'dm' ? 'Nudges go as personal messages' : 'Nudges follow each person’s settings');
+      } }, 'Save')));
 }
 
 /**
@@ -810,7 +884,7 @@ function newTaskSheet(opts) {
   if (S.ownerId === null || !canEditOwner(S.ownerId)) return;
   if (!opts || opts instanceof Event) opts = {};
   const voice = opts.voice || null;
-  const st = { due: opts.dueIso ? { key: 'pick', iso: opts.dueIso } : null, priority: opts.priority || 'medium', assignees: [], picking: false, repeat: null, photos: [] };
+  const st = { due: opts.dueIso ? { key: 'pick', iso: opts.dueIso } : null, priority: opts.priority || 'medium', assignees: [], picking: false, repeat: null, photos: [], notify: { target: null, groupId: null }, notifyOpen: false };
   // photos chosen before the task exists: compressed now, attached right after Add
   const ntPhotos = h('div', {});
   const drawPhotos = () => fill(ntPhotos, photoStrip({ images: st.photos, srcOf: (p) => p.data, editable: true, inputId: 'nt-photo-file',
@@ -823,6 +897,16 @@ function newTaskSheet(opts) {
     },
     onOpen: (i) => photoViewer(st.photos, i, (p) => p.data, null) }));
   drawPhotos();
+  // where this task's nudges go (collapsed to one line until opened)
+  const ntNotify = h('div', {});
+  const drawNotify = () => {
+    const label = st.notify.target === 'group' ? `Group: ${groupLabel(st.notify.groupId)}` : st.notify.target === 'dm' ? 'Personal message' : 'Default (My nudges)';
+    fill(ntNotify,
+      h('button', { type: 'button', class: 'chip', id: 'nt-notify', 'aria-expanded': String(st.notifyOpen), onclick: () => { st.notifyOpen = !st.notifyOpen; drawNotify(); } },
+        icon(st.notifyOpen ? 'chevron-up' : 'send', 'xs'), st.notifyOpen ? 'Done' : label),
+      st.notifyOpen && notifyChooser(st.notify, (v) => { st.notify = v; }).el);
+  };
+  drawNotify();
   let repeatPick = null; // the repeat picker (made below; draw() refreshes it when the due time changes)
   const content = h('div', {});
   const close = openSheet(content, { label: 'New task', keepOpen: true });
@@ -886,7 +970,8 @@ function newTaskSheet(opts) {
   const submit = () => {
     const text = title.value.trim();
     if (!text) return;
-    const created = createTask({ title: text, dueAt: st.due ? st.due.iso : null, priority: st.priority, notes: notesIn.value.trim(), assignees: st.assignees, isPrivate: privIn.checked, repeat: st.due ? st.repeat : null });
+    const created = createTask({ title: text, dueAt: st.due ? st.due.iso : null, priority: st.priority, notes: notesIn.value.trim(), assignees: st.assignees, isPrivate: privIn.checked, repeat: st.due ? st.repeat : null,
+      notifyTarget: st.notify.target === 'group' && !st.notify.groupId ? null : st.notify.target, notifyGroupId: st.notify.groupId });
     for (const p of created ? st.photos : []) {
       const cur = S.tasks.get(created.id);
       mutate({ ...cur, images: [...(cur.images || []), { id: p.id, width: p.width, height: p.height, createdAt: nowIso() }] },
@@ -911,6 +996,7 @@ function newTaskSheet(opts) {
       h('div', { class: 'stack' }, h('span', { class: 'field-label' }, 'Due'), dueRow, inlinePick),
       h('div', { class: 'stack' }, h('span', { class: 'field-label' }, 'Priority'), prioRow),
       h('div', { class: 'stack' }, h('span', { class: 'field-label' }, 'Repeat'), repeatPick.el),
+      h('div', { class: 'stack' }, h('span', { class: 'field-label' }, 'Nudges go to'), ntNotify),
       (S.meta.team || []).some((p) => p.id !== S.ownerId) && h('div', { class: 'stack' }, h('span', { class: 'field-label' }, 'Share with'), shareBox),
       canSetPrivate(S.ownerId) && h('label', { class: 'setting', for: 'nt-private' }, h('span', { class: 'icon-chip' }, icon('lock', 'sm')),
         h('span', { class: 'li-body' }, h('span', { class: 'li-head' }, 'Private'), privSub), privIn)),
@@ -989,7 +1075,7 @@ function voiceSheet(opts = {}) {
   const actions = h('div', { class: 'sheet-actions' }, h('button', { type: 'button', class: 'btn text', onclick: () => cancel() }, 'Cancel'), doneBtn);
   content.append(...sheetHead(note ? 'Dictate a note' : 'Say a task'), h('div', { class: 'voice-body' }, orb, status, live,
     h('p', { class: 'voice-hint' }, note ? 'Speak your note, then tap Done. You can check and edit it before it is added.'
-      : 'Say the whole task, then tap Done. Try “Demo for Margin Sales tomorrow at 9:30 pm” or “kal shaam 6 baje client call”.')), actions);
+      : 'Say the whole task, then tap Done. Try “Demo for Gritta AI tomorrow at 9:30 pm” or “kal shaam 6 baje client call”.')), actions);
 
   const transcript = () => [...finals, ...sessionFinals, interim].map((x) => x.trim()).filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
   const show = () => { live.textContent = transcript(); doneBtn.disabled = !transcript(); };
@@ -1775,6 +1861,8 @@ function taskRow(t) {
     (t.images || []).length > 0 && h('span', { class: 'meta' }, icon('image'), String(t.images.length)),
     t.repeat && h('span', { class: 'meta' }, icon('repeat'), repeatLabel(t.repeat)),
     t.private && h('span', { class: 'meta' }, icon('lock'), 'Private'),
+    t.notifyTarget === 'group' && h('span', { class: 'meta' }, icon('send'), groupLabel(t.notifyGroupId)),
+    t.notifyTarget === 'dm' && h('span', { class: 'meta' }, icon('message-circle'), 'Personal'),
     shared && h('span', { class: 'meta' }, icon('users'), `with ${firstName(personLite(others[0]).name)}${others.length > 1 ? ` +${others.length - 1}` : ''}`),
     (t.priority === 'high' || t.priority === 'urgent') && h('span', { class: 'meta' }, icon('flag', `p-${t.priority}-c`), cap(t.priority)),
     t.version === 0 && h('span', { class: 'meta' }, icon('cloud-off'), 'Not synced'),
@@ -1855,6 +1943,7 @@ function renderTask(id) {
   refs.prioIcon = h('span', {});
   refs.snoozeVal = h('span', { class: 'li-val' });
   refs.repeatVal = h('span', { class: 'li-val' });
+  refs.notifyVal = h('span', { class: 'li-val' });
   refs.peopleLead = h('span', { class: 'avatar-stack' });
   refs.peopleVal = h('span', { class: 'li-val' });
   refs.privIn = h('input', { id: 'task-private', class: 'switch', type: 'checkbox', role: 'switch', 'aria-label': 'Private task', disabled: !editable || !canSetPrivate(t.ownerPersonId),
@@ -1906,6 +1995,7 @@ function renderTask(id) {
       h('div', { class: 'card prop-list' },
         prop(icon('calendar'), 'Due', refs.dueVal, () => dueSheet(S.tasks.get(id).dueAt, (iso) => editTask(id, { dueAt: iso, ...(iso === null && { repeat: null }) }))),
         !t.repeatOf && prop(icon('repeat'), 'Repeat', refs.repeatVal, () => repeatSheet(id)),
+        !t.repeatOf && prop(icon('send'), 'Nudges go to', refs.notifyVal, () => notifySheet(id)),
         prop(refs.prioIcon, 'Priority', refs.prioVal, () => prioritySheet(S.tasks.get(id).priority, (p) => editTask(id, { priority: p }))),
         prop(icon('alarm-clock'), 'Snooze', refs.snoozeVal, () => snoozeSheet(id)),
         prop(refs.peopleLead, 'People', refs.peopleVal, () => peopleSheet(id)),
@@ -2039,6 +2129,7 @@ function refreshTaskPage(id, force) {
   } else { refs.dueVal.textContent = 'No due date · no nudges'; refs.dueVal.classList.remove('overdue'); }
   refs.prioVal.textContent = cap(t.priority);
   if (refs.repeatVal) refs.repeatVal.textContent = t.repeat ? repeatLabel(t.repeat) : 'Does not repeat';
+  if (refs.notifyVal) refs.notifyVal.textContent = notifyLabel(t);
   if (refs.prioIcon.dataset.p !== t.priority) { refs.prioIcon.dataset.p = t.priority; clear(refs.prioIcon).append(icon('flag', `p-${t.priority}-c`)); }
   const snoozed = isSnoozed(t, now);
   refs.snoozeVal.textContent = snoozed ? `Until ${fmtDateTime(Date.parse(t.snoozedUntil), now)}` : t.status === 'done' ? 'Completed' : 'Not snoozed';
@@ -2262,7 +2353,7 @@ async function boot() {
     S.tasks = new Map((await idb.getAll('tasks')).map((t) => [t.id, t]));
     S.owners = await idb.getAll('owners');
     S.outbox = (await idb.getAll('outbox')).sort((a, b) => a.seq - b.seq);
-    for (const k of ['lastSync', 'me', 'nudgeTarget', 'team']) { const v = await idb.getMeta(k); if (v !== undefined) S.meta[k] = v; }
+    for (const k of ['lastSync', 'me', 'nudgeTarget', 'team', 'groups']) { const v = await idb.getMeta(k); if (v !== undefined) S.meta[k] = v; }
     cachedMe = S.meta.me;
     splashProgress(70);
   } catch {

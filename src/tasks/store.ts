@@ -41,6 +41,10 @@ export interface TaskRow {
   images: TaskImage[];
   /** The creator's name (from createdBy), for "Created by" in the app. */
   createdByName: string | null;
+  /** Where this task's nudges go: null = each person's own setting; 'group' = one message in notifyGroupId tagging
+   *  everyone on the task (nobody gets it personally); 'dm' = a direct message to each person on the task. */
+  notifyTarget: 'group' | 'dm' | null;
+  notifyGroupId: string | null;
 }
 
 export interface TaskImage { id: string; width: number | null; height: number | null; createdAt: string }
@@ -50,7 +54,7 @@ export interface TaskDbRow {
   due_at: string | null; checklist_json: string; snoozed_until: string | null; completed_at: string | null;
   first_alert_sent_at: string | null; last_notified_at: string | null; created_by: string; created_at: string;
   updated_at: string; version: number; deleted_at: string | null; private: number;
-  repeat: string | null; repeat_of: string | null;
+  repeat: string | null; repeat_of: string | null; notify_target: string | null; notify_group_id: string | null;
 }
 
 export function toTask(r: TaskDbRow): TaskRow {
@@ -63,6 +67,7 @@ export function toTask(r: TaskDbRow): TaskRow {
     dueAt: r.due_at, checklist, snoozedUntil: r.snoozed_until, completedAt: r.completed_at,
     firstAlertSentAt: r.first_alert_sent_at, lastNotifiedAt: r.last_notified_at, createdBy: r.created_by,
     createdAt: r.created_at, updatedAt: r.updated_at, version: r.version, deletedAt: r.deleted_at, assignees: [], private: r.private === 1, repeat, repeatOf: r.repeat_of ?? null, images: [], createdByName: null,
+    notifyTarget: r.notify_target === 'group' || r.notify_target === 'dm' ? r.notify_target : null, notifyGroupId: r.notify_group_id ?? null,
   };
 }
 
@@ -132,6 +137,10 @@ export const taskInputSchema = z.object({
   private: z.boolean({ error: 'Turn private on or off' }).optional(),
   /** Repeat rule, or null to stop repeating. Needs a due time. */
   repeat: repeatSchema.nullable().optional(),
+  /** Where this task's nudges go: default (each person's own setting), group (needs notifyGroupId) or dm. */
+  notifyTarget: z.enum(['default', 'group', 'dm'], { error: 'Choose where this task is announced' }).optional()
+    .transform((v) => (v === undefined ? undefined : v === 'default' ? null : v)),
+  notifyGroupId: z.string().trim().regex(/^[\w-]+@g\.us$/, 'Choose a WhatsApp group').nullable().optional(),
   baseVersion: z.number().int().min(1).optional(),
   /** Only `false` is accepted: it undeletes a soft-deleted task. Use DELETE to delete. */
   deleted: z.literal(false, { error: 'Use the delete action to delete a task' }).optional(),
@@ -185,11 +194,11 @@ export function listActivity(db: DB, taskId: string, limit = 200) {
 // ---------- the single place that decides state transitions and re-arming ----------
 
 type Mutable = Pick<TaskRow,
-  'ownerPersonId' | 'title' | 'notes' | 'status' | 'priority' | 'dueAt' | 'checklist' | 'snoozedUntil' | 'completedAt' | 'firstAlertSentAt' | 'deletedAt' | 'private' | 'repeat'>;
+  'ownerPersonId' | 'title' | 'notes' | 'status' | 'priority' | 'dueAt' | 'checklist' | 'snoozedUntil' | 'completedAt' | 'firstAlertSentAt' | 'deletedAt' | 'private' | 'repeat' | 'notifyTarget' | 'notifyGroupId'>;
 
-const FIELDS: (keyof Mutable)[] = ['ownerPersonId', 'title', 'notes', 'status', 'priority', 'dueAt', 'checklist', 'snoozedUntil', 'completedAt', 'deletedAt', 'private', 'repeat'];
+const FIELDS: (keyof Mutable)[] = ['ownerPersonId', 'title', 'notes', 'status', 'priority', 'dueAt', 'checklist', 'snoozedUntil', 'completedAt', 'deletedAt', 'private', 'repeat', 'notifyTarget', 'notifyGroupId'];
 /** Fields whose before/after values are small enough to keep in the activity details. */
-const SHOWN = new Set<keyof Mutable>(['ownerPersonId', 'status', 'priority', 'dueAt', 'snoozedUntil', 'deletedAt', 'private', 'repeat']);
+const SHOWN = new Set<keyof Mutable>(['ownerPersonId', 'status', 'priority', 'dueAt', 'snoozedUntil', 'deletedAt', 'private', 'repeat', 'notifyTarget']);
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
@@ -201,7 +210,7 @@ const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
 export function transition(prev: Mutable | null, patch: Partial<Mutable>, nowIso: string): { next: Mutable; changed: string[]; rearmed: boolean } {
   const base: Mutable = prev ?? {
     ownerPersonId: 0, title: '', notes: '', status: 'todo', priority: 'medium', dueAt: null, checklist: [],
-    snoozedUntil: null, completedAt: null, firstAlertSentAt: null, deletedAt: null, private: false, repeat: null,
+    snoozedUntil: null, completedAt: null, firstAlertSentAt: null, deletedAt: null, private: false, repeat: null, notifyTarget: null, notifyGroupId: null,
   };
   const next: Mutable = { ...base, ...patch };
   let rearm = prev === null;
@@ -212,6 +221,8 @@ export function transition(prev: Mutable | null, patch: Partial<Mutable>, nowIso
     if (!same(next.snoozedUntil, base.snoozedUntil)) rearm = true;
     if (base.deletedAt !== null && next.deletedAt === null) rearm = true; // undeleted
     if (next.ownerPersonId !== base.ownerPersonId) rearm = true;
+    // a new destination gets a fresh first alert
+    if (next.notifyTarget !== base.notifyTarget || next.notifyGroupId !== base.notifyGroupId) rearm = true;
   }
   if (rearm) next.firstAlertSentAt = null;
   const changed: string[] = prev ? FIELDS.filter((f) => !same(base[f], next[f])) : ['title'];
@@ -243,19 +254,19 @@ function persist(db: DB, id: string, prev: TaskRow | null, next: Mutable, change
     if (!prev) {
       db.prepare(
         `INSERT INTO tasks (id, owner_person_id, title, notes, status, priority, due_at, checklist_json, snoozed_until, completed_at,
-           first_alert_sent_at, last_notified_at, created_by, created_at, updated_at, version, deleted_at, private, repeat)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 1, ?, ?, ?)`,
+           first_alert_sent_at, last_notified_at, created_by, created_at, updated_at, version, deleted_at, private, repeat, notify_target, notify_group_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 1, ?, ?, ?, ?, ?)`,
       ).run(id, next.ownerPersonId, next.title, next.notes, next.status, next.priority, next.dueAt, JSON.stringify(next.checklist),
         next.snoozedUntil, next.completedAt, next.firstAlertSentAt, actor, nowIso, nowIso, next.deletedAt, next.private ? 1 : 0,
-        next.repeat ? JSON.stringify(next.repeat) : null);
+        next.repeat ? JSON.stringify(next.repeat) : null, next.notifyTarget, next.notifyGroupId);
     } else {
       const info = db.prepare(
         `UPDATE tasks SET owner_person_id = ?, title = ?, notes = ?, status = ?, priority = ?, due_at = ?, checklist_json = ?,
-           snoozed_until = ?, completed_at = ?, first_alert_sent_at = ?, deleted_at = ?, private = ?, repeat = ?, updated_at = ?, version = version + 1
+           snoozed_until = ?, completed_at = ?, first_alert_sent_at = ?, deleted_at = ?, private = ?, repeat = ?, notify_target = ?, notify_group_id = ?, updated_at = ?, version = version + 1
          WHERE id = ? AND version = ?`,
       ).run(next.ownerPersonId, next.title, next.notes, next.status, next.priority, next.dueAt, JSON.stringify(next.checklist),
         next.snoozedUntil, next.completedAt, next.firstAlertSentAt, next.deletedAt, next.private ? 1 : 0,
-        next.repeat ? JSON.stringify(next.repeat) : null, nowIso, id, prev.version);
+        next.repeat ? JSON.stringify(next.repeat) : null, next.notifyTarget, next.notifyGroupId, nowIso, id, prev.version);
       if (info.changes !== 1) throw new Error('task changed concurrently');
     }
     if (assignees) {
@@ -295,6 +306,8 @@ export function saveTask(db: DB, id: string, input: TaskInput, actor: { email: s
     ...(input.checklist !== undefined && { checklist: input.checklist }),
     ...(input.private !== undefined && { private: input.private }),
     ...(input.repeat !== undefined && { repeat: input.repeat }),
+    ...(input.notifyTarget !== undefined && { notifyTarget: input.notifyTarget }),
+    ...(input.notifyGroupId !== undefined && { notifyGroupId: input.notifyGroupId }),
     ...(input.deleted === false && { deletedAt: null }),
   };
   const owner = input.ownerPersonId ?? prev?.ownerPersonId ?? actor.personId;
@@ -302,6 +315,8 @@ export function saveTask(db: DB, id: string, input: TaskInput, actor: { email: s
   patch.ownerPersonId = owner;
   const { next, changed, rearmed } = transition(prev, patch, nowIso);
   if (next.repeat && !next.dueAt) throw new StoreError('validation', 'validation failed', { repeat: 'Pick a due time for a repeating task' });
+  if (next.notifyTarget !== 'group') next.notifyGroupId = null; // a group only matters for group tasks
+  else if (!next.notifyGroupId) throw new StoreError('validation', 'validation failed', { notifyGroupId: 'Choose a WhatsApp group for this task' });
   // people on the task: never the owner, no duplicates; an owner change drops the new owner from the list
   let assignees: { set: number[]; added: number[]; removed: number[] } | undefined;
   const current = prev ? prev.assignees : [];
