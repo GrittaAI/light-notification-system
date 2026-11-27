@@ -205,6 +205,23 @@ CREATE TABLE IF NOT EXISTS task_images (
 );
 CREATE INDEX IF NOT EXISTS idx_task_images_task ON task_images (task_id);
 
+-- WhatsApp messages "X added you to a task" / "X removed you from a task", queued in the same transaction as the
+-- change and sent by the nudge job (retried until sent). An add and a remove of the same person that were never
+-- sent cancel out.
+CREATE TABLE IF NOT EXISTS task_share_notices (
+  id          INTEGER PRIMARY KEY,
+  task_id     TEXT NOT NULL,
+  person_id   INTEGER NOT NULL,
+  kind        TEXT NOT NULL CHECK (kind IN ('added', 'removed')),
+  actor       TEXT NOT NULL,
+  created_at  TEXT NOT NULL,
+  status      TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'sent', 'skipped', 'failed')),
+  attempts    INTEGER NOT NULL DEFAULT 0,
+  last_error  TEXT,
+  done_at     TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_share_notices_pending ON task_share_notices (status, created_at);
+
 -- Shared tasks: people on a task besides its owner. Each has their own nudge state, so everyone is nudged
 -- separately (own channel, timing, quiet hours). Re-arming a task clears first_alert_sent_at here too.
 CREATE TABLE IF NOT EXISTS task_assignees (

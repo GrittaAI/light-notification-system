@@ -46,7 +46,9 @@ describe('task photos', () => {
     const put = (body: unknown) => t.request('PUT', `/api/app/tasks/${id}/images/${uuid()}`, { cookie: annC, body });
     expect((await put({ data: 'data:image/png;base64,iVBORw0KGgo=' })).status).toBe(400);
     expect((await put({ data: `data:image/jpeg;base64,${Buffer.from('not an image').toString('base64')}` })).status).toBe(400);
-    expect((await put({ data: jpeg(800 * 1024) })).status).toBe(413); // over the 1 MB body limit
+    // over the 1 MB body limit: refused with 413 (or, when the server answers before the body is sent, a reset connection)
+    const big = await put({ data: jpeg(800 * 1024) }).then((r) => r.status, (e: NodeJS.ErrnoException) => e.code);
+    expect([413, 'EPIPE', 'ECONNRESET']).toContain(big);
     expect((await put({ data: jpeg(710 * 1024) })).json.fields.image).toMatch(/too large/);
     expect((await put({ data: webp() })).status).toBe(200);
     for (let i = 0; i < 9; i++) expect((await put({ data: jpeg(100) })).status).toBe(200);

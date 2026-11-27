@@ -80,7 +80,8 @@ describe('shared tasks: access and sync', () => {
 describe('shared tasks: nudges', () => {
   const sender = () => {
     const sent: { chatId: string; text: string; mentions: string[] }[] = [];
-    return { sent, whatsapp: { async sendGroupMessage(chatId: string, text: string, mentions: string[]) { sent.push({ chatId, text, mentions }); }, async sendDirectMessage() {} } };
+    // only reminders here ("added you" messages are tested below)
+    return { sent, whatsapp: { async sendGroupMessage(chatId: string, text: string, mentions: string[]) { if (text.startsWith('*Reminder')) sent.push({ chatId, text, mentions }); }, async sendDirectMessage() {} } };
   };
 
   it('owner and each person on the task get their own nudge; state is per person; snooze re-arms everyone', async () => {
@@ -113,5 +114,44 @@ describe('shared tasks: nudges', () => {
     const w = sender();
     await runTaskNudges(t.db, { whatsapp: w.whatsapp, warned: new Map() }, new Date(T0 + 30 * MIN));
     expect(w.sent).toHaveLength(0);
+  });
+
+  it('people added to a task get "X added you" (and "X removed you") on WhatsApp, once, with the title and due', async () => {
+    const { t, annC, bob, cy, id } = await setup();
+    const all: { chatId: string; text: string; mentions: string[] }[] = [];
+    const whatsapp = { async sendGroupMessage(chatId: string, text: string, mentions: string[]) { all.push({ chatId, text, mentions }); }, async sendDirectMessage() {} };
+    await runTaskNudges(t.db, { whatsapp, warned: new Map() }, new Date(T0)); // due at +20, lead 10: no reminder yet
+    expect(all).toHaveLength(1);
+    expect(all[0]!.text).toBe('*ann added you to a task* @919822222222\n\n*Client demo*\n_Due in 20 min, at 8:50 AM_');
+    expect(all[0]!.mentions).toEqual(['919822222222']);
+    await runTaskNudges(t.db, { whatsapp, warned: new Map() }, new Date(T0 + MIN));
+    expect(all).toHaveLength(1); // sent once
+    // added then removed before the job runs: nothing; a real removal: "removed you"
+    const cur = (await t.request('GET', `/api/app/tasks/${id}`, { cookie: annC })).json;
+    const v2 = (await t.request('PUT', `/api/app/tasks/${id}`, { cookie: annC, body: { title: 'Client demo', assignees: [bob.id, cy.id], baseVersion: cur.version } })).json;
+    await t.request('PUT', `/api/app/tasks/${id}`, { cookie: annC, body: { title: 'Client demo', assignees: [], baseVersion: v2.version } });
+    await runTaskNudges(t.db, { whatsapp, warned: new Map() }, new Date(T0 + 2 * MIN));
+    expect(all.map((m) => m.text.split('\n')[0])).toEqual(['*ann added you to a task* @919822222222', '*ann removed you from a task* @919822222222']);
+  });
+
+  it('notices: nobody is told about their own change; failures retry; private titles stay hidden', async () => {
+    const { t, bob, bobC, cy, id } = await setup();
+    t.db.prepare(`DELETE FROM task_share_notices`).run();
+    // Bob (on the task) adds Cy: Cy is told "bob added you", Bob is not told anything
+    const cur = (await t.request('GET', `/api/app/tasks/${id}`, { cookie: bobC })).json;
+    await t.request('PUT', `/api/app/tasks/${id}`, { cookie: bobC, body: { title: 'Client demo', assignees: [bob.id, cy.id], baseVersion: cur.version } });
+    let fail = true;
+    const all: string[] = [];
+    const whatsapp = { async sendGroupMessage(_c: string, text: string) { if (fail) throw new Error('WAHA HTTP 500'); all.push(text); }, async sendDirectMessage() {} };
+    await runTaskNudges(t.db, { whatsapp, warned: new Map() }, new Date(T0));
+    expect(all).toHaveLength(0);
+    expect((t.db.prepare(`SELECT status, attempts FROM task_share_notices`).get() as { status: string; attempts: number })).toEqual({ status: 'pending', attempts: 1 });
+    fail = false;
+    await runTaskNudges(t.db, { whatsapp, warned: new Map() }, new Date(T0 + MIN));
+    expect(all).toEqual(['*bob added you to a task* @919833333333\n\n*Client demo*\n_Due in 19 min, at 8:50 AM_']);
+    // a private task: the title never goes to WhatsApp
+    const { noticeMessage } = await import('../src/tasks/nudges.js');
+    const task = { title: 'Doctor', private: true, dueAt: null } as any;
+    expect(noticeMessage('added', 'Ann', task, new Date(T0), '@91')).toBe('*Ann added you to a task* @91\n\n*🔒 Private task*\n_No due date_');
   });
 });

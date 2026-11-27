@@ -39,6 +39,8 @@ export interface TaskRow {
   repeatOf: string | null;
   /** Reference photos (metadata; the bytes are served by GET .../images/:id). */
   images: TaskImage[];
+  /** The creator's name (from createdBy), for "Created by" in the app. */
+  createdByName: string | null;
 }
 
 export interface TaskImage { id: string; width: number | null; height: number | null; createdAt: string }
@@ -60,7 +62,7 @@ export function toTask(r: TaskDbRow): TaskRow {
     id: r.id, ownerPersonId: r.owner_person_id, title: r.title, notes: r.notes, status: r.status, priority: r.priority,
     dueAt: r.due_at, checklist, snoozedUntil: r.snoozed_until, completedAt: r.completed_at,
     firstAlertSentAt: r.first_alert_sent_at, lastNotifiedAt: r.last_notified_at, createdBy: r.created_by,
-    createdAt: r.created_at, updatedAt: r.updated_at, version: r.version, deletedAt: r.deleted_at, assignees: [], private: r.private === 1, repeat, repeatOf: r.repeat_of ?? null, images: [],
+    createdAt: r.created_at, updatedAt: r.updated_at, version: r.version, deletedAt: r.deleted_at, assignees: [], private: r.private === 1, repeat, repeatOf: r.repeat_of ?? null, images: [], createdByName: null,
   };
 }
 
@@ -80,7 +82,13 @@ export function withAssignees(db: DB, tasks: TaskRow[]): TaskRow[] {
       .all(...chunk) as { id: string; task_id: string; width: number | null; height: number | null; created_at: string }[];
     for (const r of irows) (imgs.get(r.task_id) ?? imgs.set(r.task_id, []).get(r.task_id)!).push({ id: r.id, width: r.width, height: r.height, createdAt: r.created_at });
   }
-  return tasks.map((t) => ({ ...t, assignees: byTask.get(t.id) ?? [], images: imgs.get(t.id) ?? [] }));
+  const emails = [...new Set(tasks.map((t) => t.createdBy.toLowerCase()))];
+  const names = new Map<string, string>();
+  for (let i = 0; i < emails.length; i += 500) {
+    const chunk = emails.slice(i, i + 500);
+    for (const r of db.prepare(`SELECT email, name FROM people WHERE email IN (${chunk.map(() => '?').join(',')})`).all(...chunk) as { email: string; name: string }[]) names.set(r.email, r.name);
+  }
+  return tasks.map((t) => ({ ...t, assignees: byTask.get(t.id) ?? [], images: imgs.get(t.id) ?? [], createdByName: names.get(t.createdBy.toLowerCase()) ?? null }));
 }
 
 export const isAssignee = (db: DB, taskId: string, personId: number | null): boolean =>
@@ -255,6 +263,7 @@ function persist(db: DB, id: string, prev: TaskRow | null, next: Mutable, change
       for (const p of assignees.removed) del.run(id, p);
       const ins = db.prepare(`INSERT OR IGNORE INTO task_assignees (task_id, person_id, added_by, added_at) VALUES (?, ?, ?, ?)`);
       for (const p of assignees.added) ins.run(id, p, actor, nowIso);
+      queueShareNotices(db, id, assignees, next.ownerPersonId, actor, nowIso);
     }
     // the same re-arm decision (transition) applies to everyone on the task
     if (rearmed && prev) db.prepare(`UPDATE task_assignees SET first_alert_sent_at = NULL WHERE task_id = ?`).run(id);
@@ -484,4 +493,26 @@ export function getTaskImage(db: DB, taskId: string, imageId: string): { bytes: 
   const r = db.prepare(`SELECT data, type FROM task_images WHERE id = ? AND task_id = ? AND deleted_at IS NULL AND data IS NOT NULL`).get(imageId, taskId) as
     { data: Buffer; type: string } | undefined;
   return r ? { bytes: r.data, type: r.type } : undefined;
+}
+
+// ---------- "added you / removed you" WhatsApp notices ----------
+
+/**
+ * Queues one notice per person added to or removed from a task (never for the person who made the change, nor for the
+ * owner). An unsent opposite notice for the same person cancels out instead (added then removed = nothing to say).
+ * Runs inside the task's write transaction, so a notice exists exactly when the change does.
+ */
+function queueShareNotices(db: DB, taskId: string, a: { added: number[]; removed: number[] }, ownerId: number, actor: string, nowIso: string): void {
+  const self = (db.prepare(`SELECT id FROM people WHERE email = ?`).get(actor.toLowerCase()) as { id: number } | undefined)?.id;
+  const opposite = db.prepare(`SELECT id FROM task_share_notices WHERE task_id = ? AND person_id = ? AND kind = ? AND status = 'pending'`);
+  const drop = db.prepare(`DELETE FROM task_share_notices WHERE id = ?`);
+  const ins = db.prepare(`INSERT INTO task_share_notices (task_id, person_id, kind, actor, created_at) VALUES (?, ?, ?, ?, ?)`);
+  const queue = (personId: number, kind: 'added' | 'removed') => {
+    if (personId === self || personId === ownerId) return;
+    const o = opposite.get(taskId, personId, kind === 'added' ? 'removed' : 'added') as { id: number } | undefined;
+    if (o) { drop.run(o.id); return; }
+    ins.run(taskId, personId, kind, actor, nowIso);
+  };
+  for (const p of a.added) queue(p, 'added');
+  for (const p of a.removed) queue(p, 'removed');
 }

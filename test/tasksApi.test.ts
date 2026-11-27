@@ -49,24 +49,23 @@ describe('tasks API: create and update', () => {
     expect((await put(annC, id, { title: 'v3', baseVersion: 2 })).json.version).toBe(3);
   });
 
-  it('moving a task needs edit access to both the old and the new owner', async () => {
+  it('nobody but the superadmin creates in or moves into someone else\'s list (even with an edit grant)', async () => {
     const { t, ann, bob, annC, bobC, put } = await twoUsers();
     const id = uuid();
     await put(annC, id, { title: 'mine' });
     expect((await put(annC, id, { title: 'mine', baseVersion: 1, ownerPersonId: bob.id })).status).toBe(403);
     expect((await put(annC, uuid(), { title: 'for bob', ownerPersonId: bob.id })).status).toBe(403);
     expect((await put(annC, uuid(), { title: 'x', ownerPersonId: 9999 })).status).toBe(400);
-    // bob may edit ann's list, but cannot move ann's task into a list he cannot edit... ann can edit bob's after a grant
     t.db.prepare(`INSERT INTO access_grants (grantee_person_id, owner_person_id, level, created_by, created_at) VALUES (?, ?, 'edit', 'x', 't')`).run(ann.id, bob.id);
-    const moved = await put(annC, id, { title: 'mine', baseVersion: 1, ownerPersonId: bob.id });
+    expect((await put(annC, id, { title: 'mine', baseVersion: 1, ownerPersonId: bob.id })).status).toBe(403);
+    expect((await put(annC, uuid(), { title: 'x', ownerPersonId: bob.id })).status).toBe(403);
+    // the superadmin can move it (support)
+    const sup = await t.loginSuper();
+    const moved = await put(sup, id, { title: 'mine', baseVersion: 1, ownerPersonId: bob.id });
     expect(moved.status).toBe(200);
     expect(moved.json.ownerPersonId).toBe(bob.id);
-    // ann lost nothing: she still has edit on bob's list; but a view grant is not enough to move IN
-    t.db.prepare(`UPDATE access_grants SET level = 'view'`).run();
-    expect((await put(annC, uuid(), { title: 'x', ownerPersonId: bob.id })).status).toBe(403);
-    // bob (the owner now) can edit
+    // bob (the owner now) can edit; ann cannot move it back
     expect((await put(bobC, id, { title: 'bob edits', baseVersion: 2 })).status).toBe(200);
-    // ann (view grant only) cannot move it back
     expect((await put(annC, id, { title: 'x', baseVersion: 3, ownerPersonId: ann.id })).status).toBe(403);
   });
 
@@ -225,9 +224,8 @@ describe('tasks API: re-arming (first_alert_sent_at)', () => {
 describe('tasks API: activity', () => {
   it('records the actor and the changed fields for every change, never secrets', async () => {
     const { t, ann, bob, annC, bobC, put, act } = await twoUsers();
-    t.db.prepare(`INSERT INTO access_grants (grantee_person_id, owner_person_id, level, created_by, created_at) VALUES (?, ?, 'edit', 'x', 't')`).run(bob.id, ann.id);
     const id = uuid();
-    await put(annC, id, { title: 'x', dueAt: '2026-11-16T05:00:00Z' });
+    await put(annC, id, { title: 'x', dueAt: '2026-11-16T05:00:00Z', assignees: [bob.id] }); // bob works on it as a shared task
     await put(bobC, id, { title: 'x2', priority: 'urgent', baseVersion: 1 });
     await act(annC, id, 'snooze', { minutes: 30 });
     await act(annC, id, 'done');

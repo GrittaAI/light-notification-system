@@ -1911,7 +1911,9 @@ function renderTask(id) {
         prop(refs.peopleLead, 'People', refs.peopleVal, () => peopleSheet(id)),
         h('label', { class: 'list-item two private-row', for: 'task-private' }, h('span', { class: 'li-lead' }, icon('lock')),
           h('span', { class: 'li-body' }, h('span', { class: 'li-head' }, 'Private'), h('span', { class: 'li-sub' }, refs.privSub)), h('span', { class: 'li-trail' }, refs.privIn)),
-        listItem({ lead: owner ? avatar(owner, 'sm') : h('span', { class: 'avatar sm' }, '?'), head: 'List', sub: h('span', { class: 'li-val' }, owner ? (owner.id === myOwnerId() ? 'My tasks' : owner.name) : 'Unknown') })),
+        listItem({ lead: owner ? avatar(owner, 'sm') : h('span', { class: 'avatar sm' }, '?'), head: 'List', sub: h('span', { class: 'li-val' }, owner ? (owner.id === myOwnerId() ? 'My tasks' : owner.name) : 'Unknown') }),
+        listItem({ lead: icon('user'), head: 'Created by', sub: h('span', { class: 'li-val' },
+          `${t.createdBy === (S.me && S.me.email) ? 'You' : t.createdByName || (t.createdBy || '').split('@')[0] || 'Someone'} · ${fmtDateTime(Date.parse(t.createdAt), nowMs())}`) })),
       h('div', {}, h('div', { class: 'block-label' }, icon('pencil', 'sm'), 'Notes', h('span', { class: 'spacer' }),
         editable && voiceSupported && h('button', { type: 'button', class: 'icon-btn tonal', id: 'notes-mic', 'aria-label': 'Dictate a note', title: 'Dictate a note',
           onclick: () => voiceSheet({ note: { onText: (txt) => appendToNotes(id, txt, notes) } }) }, icon('mic', 'sm'))),
@@ -1980,7 +1982,7 @@ function renderChecklist(id, refs, focusLast) {
 function drawPeople(t, refs) {
   const ids = [t.ownerPersonId, ...(t.assignees || [])];
   fill(refs.peopleLead, ids.slice(0, 2).map((i) => avatar(personLite(i), 'sm')));
-  refs.peopleVal.textContent = ids.length === 1 ? `Only ${ids[0] === myOwnerId() ? 'you' : firstName(personLite(ids[0]).name)} · tap to share`
+  refs.peopleVal.textContent = ids.length === 1 ? `Only ${ids[0] === myOwnerId() ? 'you' : firstName(personLite(ids[0]).name)}${canEditTask(t) ? ' · tap to share' : ''}`
     : ids.map((i) => (i === myOwnerId() ? 'You' : firstName(personLite(i).name))).join(', ');
 }
 

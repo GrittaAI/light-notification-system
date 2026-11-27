@@ -404,8 +404,6 @@ async function renderAccess(ctx) {
     try { await fn(); if (okText) ctx.toast(okText); await reload(); }
     catch (e) { ctx.toast(errText(e), { kind: 'error' }); await reload().catch(() => {}); }
   };
-  const levelSeg = (level, onChange, disabled) => h('div', { class: 'seg mini', role: 'radiogroup', 'aria-label': 'Access level' },
-    [['view', 'View', 'eye'], ['edit', 'Edit', 'pencil']].map(([v, l, ic]) => h('button', { type: 'button', role: 'radio', 'aria-checked': String(level === v), disabled, onclick: () => { if (level !== v) onChange(v); } }, icon(ic, 'xs'), l)));
 
   function draw() {
     if (!selected) { clear(view).append(h('p', { class: 'muted' }, 'No people yet.')); return; }
@@ -415,41 +413,35 @@ async function renderAccess(ctx) {
     const already = new Set(seeMine.map((g) => g.granteePersonId));
     const candidates = active.filter((p) => p.id !== selected.id && !already.has(p.id));
     let addWho = candidates.some((p) => p.id === addPick) ? addPick : candidates[0] ? candidates[0].id : null;
-    let addLevel = 'view';
     const picker = pickerField(ctx, { id: 'access-person', label: 'Whose list', title: 'Whose list?', value: selected.id,
       options: active.map((p) => personOption(ctx, p, S.me.personId)), onChange: (v) => { selected = active.find((p) => p.id === v); draw(); } });
     const addSel = pickerField(ctx, { id: 'access-add-person', label: 'Person', title: 'Give access to', value: addWho, disabled: lockedList || !candidates.length,
       options: candidates.map((p) => personOption(ctx, p, S.me.personId)), onChange: (v) => { addWho = v; addPick = v; draw(); } });
-    const addSeg = h('div', { class: 'seg', role: 'radiogroup', 'aria-label': 'New access level' },
-      [['view', 'Can view', 'eye'], ['edit', 'Can edit', 'pencil']].map(([v, l, ic]) => h('button', { type: 'button', role: 'radio', 'aria-checked': String(addLevel === v), disabled: lockedList, onclick: (ev) => {
-        addLevel = v;
-        for (const b of ev.currentTarget.parentNode.children) b.setAttribute('aria-checked', String(b === ev.currentTarget));
-      } }, icon(ic, 'xs'), l)));
     const person = (name) => h('span', { class: 'avatar sm' }, initials(name));
     fill(view,
       field(ctx, 'Whose list', picker, { id: 'access-person' }),
-      h('div', { class: 'callout info' }, icon('info'), h('span', {}, 'Everyone sees their own list and admins see every list. Grant access here so a member can view or edit someone else’s list.')),
+      h('div', { class: 'callout info' }, icon('info'), h('span', {}, 'Everyone edits only their own list. Admins can view every list; give access here so a member can view someone else’s list. To work on a task together, share that task instead.')),
       lockedList && h('div', { class: 'callout danger' }, icon('lock'), h('span', {}, 'Only the owner can change access to the owner’s list.')),
       h('div', {}, cardTitle(ctx, 'users', `Who can see ${selected.name}’s list`),
         h('div', { class: 'card', id: 'access-see-mine' },
-          selected.role === 'admin' && h('p', { class: 'small muted card-pad' }, 'As an admin, this person already sees every list.'),
+          selected.role === 'admin' && h('p', { class: 'small muted card-pad' }, 'Admins can already view every list.'),
           seeMine.length ? seeMine.map((g) => h('div', { class: 'list-item', 'data-grantee': g.granteePersonId },
             h('span', { class: 'li-lead' }, person(g.granteeName)), h('span', { class: 'li-body' }, h('span', { class: 'li-head' }, g.granteeName)),
-            h('span', { class: 'li-trail' }, levelSeg(g.level, (lv) => act(() => api('POST', '/api/access-grants', { granteePersonId: g.granteePersonId, ownerPersonId: g.ownerPersonId, level: lv }), 'Access changed'), lockedList),
+            h('span', { class: 'li-trail' }, h('span', { class: 'pill' }, icon('eye', 'xs'), 'Can view'),
               h('button', { type: 'button', class: 'icon-btn', 'aria-label': `Remove ${g.granteeName}'s access`, disabled: lockedList, onclick: () => act(() => api('DELETE', `/api/access-grants/${g.id}`), 'Access removed') }, icon('trash-2', 'sm')))))
             : h('p', { class: 'muted card-pad' }, 'No one else can see this list yet.'))),
       h('div', {}, cardTitle(ctx, 'user-plus', 'Give access'),
         h('div', { class: 'card card-pad stack' },
-          candidates.length ? [field(ctx, 'Person', addSel, { id: 'access-add-person' }), addSeg,
-            h('button', { type: 'button', class: 'btn', id: 'add-access', disabled: lockedList, onclick: () => addWho && act(() => api('POST', '/api/access-grants', { granteePersonId: addWho, ownerPersonId: selected.id, level: addLevel }), 'Access added') }, icon('plus'), 'Give access')]
+          candidates.length ? [field(ctx, 'Person', addSel, { id: 'access-add-person' }),
+            h('button', { type: 'button', class: 'btn', id: 'add-access', disabled: lockedList, onclick: () => addWho && act(() => api('POST', '/api/access-grants', { granteePersonId: addWho, ownerPersonId: selected.id, level: 'view' }), 'Access added') }, icon('plus'), 'Give view access')]
             : h('p', { class: 'muted' }, 'Everyone already has access.'))),
       h('div', {}, cardTitle(ctx, 'eye', `Lists ${selected.name} can see`),
         h('div', { class: 'card', id: 'access-iSee' },
-          selected.role === 'admin' && h('p', { class: 'small muted card-pad' }, 'Admins see all lists.'),
+          selected.role === 'admin' && h('p', { class: 'small muted card-pad' }, 'Admins can view all lists.'),
           iSee.length ? iSee.map((g) => {
             const locked = g.ownerPersonId && (people.find((p) => p.id === g.ownerPersonId) || {}).isSuperadmin && !isSuper;
             return h('div', { class: 'list-item' }, h('span', { class: 'li-lead' }, person(g.ownerName)), h('span', { class: 'li-body' }, h('span', { class: 'li-head' }, g.ownerName)),
-              h('span', { class: 'li-trail' }, h('span', { class: 'pill' }, g.level === 'edit' ? 'Can edit' : 'Can view'),
+              h('span', { class: 'li-trail' }, h('span', { class: 'pill' }, 'Can view'),
                 h('button', { type: 'button', class: 'icon-btn', 'aria-label': `Remove access to ${g.ownerName}'s list`, disabled: !!locked, onclick: () => act(() => api('DELETE', `/api/access-grants/${g.id}`), 'Access removed') }, icon('trash-2', 'sm'))));
           }) : h('p', { class: 'muted card-pad' }, 'No lists beyond their own.'))));
   }

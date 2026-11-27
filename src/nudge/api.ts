@@ -60,7 +60,8 @@ function parseIntId(raw: string | undefined): number {
 const grantSchema = z.object({
   granteePersonId: z.number().int().positive(),
   ownerPersonId: z.number().int().positive(),
-  level: z.enum(['view', 'edit']),
+  // other people's lists are view only: an 'edit' grant is stored as 'view'
+  level: z.enum(['view', 'edit']).optional().transform(() => 'view' as const),
 });
 
 export function createNudgeApi(deps: NudgeApiDeps) {

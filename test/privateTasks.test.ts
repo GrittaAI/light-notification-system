@@ -69,9 +69,11 @@ describe('private tasks', () => {
     const pub = uuid();
     const p = await t.request('PUT', `/api/app/tasks/${pub}`, { cookie: annC, body: { title: 'Team lunch' } });
     expect(p.json.private).toBe(false);
-    expect((await t.request('PUT', `/api/app/tasks/${pub}`, { cookie: cyC, body: { title: 'Team lunch', private: true, baseVersion: p.json.version } })).status).toBe(403);
-    // sending the unchanged value is fine
-    expect((await t.request('PUT', `/api/app/tasks/${pub}`, { cookie: cyC, body: { title: 'Team lunch!', private: false, baseVersion: p.json.version } })).status).toBe(200);
+    // Cy on Ann's shared task may edit it, but not make it private; sending the unchanged value is fine
+    const cyId = (t.db.prepare(`SELECT id FROM people WHERE email = 'cy@example.com'`).get() as { id: number }).id;
+    const sh = await t.request('PUT', `/api/app/tasks/${pub}`, { cookie: annC, body: { title: 'Team lunch', assignees: [cyId], baseVersion: p.json.version } });
+    expect((await t.request('PUT', `/api/app/tasks/${pub}`, { cookie: cyC, body: { title: 'Team lunch', private: true, baseVersion: sh.json.version } })).status).toBe(403);
+    expect((await t.request('PUT', `/api/app/tasks/${pub}`, { cookie: cyC, body: { title: 'Team lunch!', private: false, baseVersion: sh.json.version } })).status).toBe(200);
     // Bob on the private task can edit it but not make it public
     const s = await t.request('PUT', `/api/app/tasks/${id}`, { cookie: annC, body: { title: 'Doctor visit', assignees: [bob.id], baseVersion: created.version } });
     const bobC = await t.loginWithCode('bob@example.com');

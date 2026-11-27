@@ -24,19 +24,21 @@ describe('access.ts', () => {
     expect(canEdit(w.db, w.actor(w.ann), w.bob.id)).toBe(false);
   });
 
-  it('a view grant allows view only; an edit grant allows both; grants are one-directional', () => {
+  it('any grant (view or edit) allows view only; grants are one-directional', () => {
     const w = world();
     w.grant(w.ann.id, w.bob.id, 'view');
     w.grant(w.ann.id, w.cy.id, 'edit');
     const a = w.actor(w.ann);
     expect([canView(w.db, a, w.bob.id), canEdit(w.db, a, w.bob.id)]).toEqual([true, false]);
-    expect([canView(w.db, a, w.cy.id), canEdit(w.db, a, w.cy.id)]).toEqual([true, true]);
+    expect([canView(w.db, a, w.cy.id), canEdit(w.db, a, w.cy.id)]).toEqual([true, false]); // other people's lists are view only
     expect(canView(w.db, w.actor(w.bob), w.ann.id)).toBe(false);
   });
 
-  it('admins and the superadmin edit everything', () => {
+  it('admins view every list but edit only their own; the superadmin edits everything', () => {
     const w = world();
-    expect(canEdit(w.db, w.actor(w.adm, 'admin'), w.ann.id)).toBe(true);
+    expect(canView(w.db, w.actor(w.adm, 'admin'), w.ann.id)).toBe(true);
+    expect(canEdit(w.db, w.actor(w.adm, 'admin'), w.ann.id)).toBe(false);
+    expect(canEdit(w.db, w.actor(w.adm, 'admin'), w.adm.id)).toBe(true);
     expect(canEdit(w.db, { email: 's@example.com', role: 'superadmin', personId: null }, w.ann.id)).toBe(true);
     expect(canEdit(w.db, { email: 's@example.com', role: 'superadmin', personId: null }, 9999)).toBe(false); // no such owner
   });
@@ -60,11 +62,11 @@ describe('access.ts', () => {
     w.grant(w.bob.id, w.ann.id, 'view');
     w.grant(w.bob.id, w.cy.id, 'edit');
     expect(visibleOwners(w.db, w.actor(w.bob))).toEqual([
-      { id: w.bob.id, name: 'bob', level: 'edit', avatarAt: null }, { id: w.ann.id, name: 'ann', level: 'view', avatarAt: null }, { id: w.cy.id, name: 'cy', level: 'edit', avatarAt: null },
+      { id: w.bob.id, name: 'bob', level: 'edit', avatarAt: null }, { id: w.ann.id, name: 'ann', level: 'view', avatarAt: null }, { id: w.cy.id, name: 'cy', level: 'view', avatarAt: null },
     ]);
     const all = visibleOwners(w.db, w.actor(w.cy, 'admin'));
     expect(all.map((o) => o.name)).toEqual(['cy', 'adm', 'ann', 'bob']);
-    expect(all.every((o) => o.level === 'edit')).toBe(true);
+    expect(all.map((o) => o.level)).toEqual(['edit', 'view', 'view', 'view']); // an admin edits only their own list
     expect(visibleOwners(w.db, { email: 's@example.com', role: 'superadmin', personId: null }).map((o) => o.name)).toEqual(['adm', 'ann', 'bob', 'cy']);
   });
 });
@@ -97,7 +99,7 @@ describe('access grants API', () => {
 
     await t.request('POST', '/api/access-grants', { cookie: adm, body: { granteePersonId: ann.id, ownerPersonId: bob.id, level: 'edit' } });
     expect((await t.request('GET', '/api/access-grants', { cookie: adm })).json).toHaveLength(1); // upsert, not a duplicate
-    expect((await t.request('PUT', `/api/app/tasks/${id}`, { cookie: annC, body: { title: 'edited by ann', baseVersion: 1 } })).status).toBe(200);
+    expect((await t.request('PUT', `/api/app/tasks/${id}`, { cookie: annC, body: { title: 'edited by ann', baseVersion: 1 } })).status).toBe(403); // view only now
 
     expect((await t.request('DELETE', `/api/access-grants/${g.json.id}`, { cookie: adm })).status).toBe(200);
     expect((await t.request('GET', `/api/app/tasks?owner=${bob.id}`, { cookie: annC })).status).toBe(403);

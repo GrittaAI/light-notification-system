@@ -6,7 +6,7 @@ import { logger } from '../logger.js';
 import { type PersonDbRow, type PersonRow, toPerson } from '../people.js';
 import type { WhatsApp } from '../whatsapp.js';
 import { getTaskSettings, type TaskSettings } from './settings.js';
-import { advanceMissedRepeats, type TaskDbRow, type TaskRow, toTask } from './store.js';
+import { advanceMissedRepeats, getTask, type TaskDbRow, type TaskRow, toTask } from './store.js';
 
 const log = logger.child({ module: 'task-nudges' });
 
@@ -242,6 +242,12 @@ export async function runTaskNudges(db: DB, deps: NudgeDeps, now: Date = new Dat
     } catch (err) {
       log.error('advancing repeating tasks failed', { err });
     }
+    // "X added you to a task" messages (own guard as well)
+    try {
+      await sendShareNotices(db, deps, now, settings);
+    } catch (err) {
+      log.error('sending share notices failed', { err });
+    }
     const tasksByOwner = new Map<number, TaskRow[]>();
     const rows = db
       .prepare(
@@ -321,4 +327,63 @@ export async function runTaskNudges(db: DB, deps: NudgeDeps, now: Date = new Dat
     log.error('task nudge run crashed', { err });
   }
   return result;
+}
+
+// ---------- "added you / removed you" messages ----------
+
+const NOTICE_MAX_ATTEMPTS = 10;
+const NOTICE_MAX_AGE_MS = 48 * 3600_000;
+
+/** Who made the change, as a name ("Ravi Kumar"); the email's first part when they have no person row. */
+function actorName(db: DB, email: string): string {
+  const r = db.prepare(`SELECT name FROM people WHERE email = ?`).get(email.toLowerCase()) as { name: string } | undefined;
+  return r?.name ?? (email.split('@')[0] || email);
+}
+
+/** The message for one notice. Private tasks never show their title (same rule as nudges). */
+export function noticeMessage(kind: 'added' | 'removed', actor: string, task: TaskRow, now: Date, who: string): string {
+  const tag = who ? ` ${who}` : '';
+  if (kind === 'removed') return [`*${oneLine(actor)} removed you from a task*${tag}`, '', `*${shownTitle(task)}*`].join('\n');
+  const due = task.dueAt ? dueLine(task.dueAt, now) : 'No due date';
+  return [`*${oneLine(actor)} added you to a task*${tag}`, '', `*${shownTitle(task)}*`, `_${due}_`].join('\n');
+}
+
+/**
+ * Sends queued notices to each person's usual nudge destination (their group tag or DM), right away (quiet hours do
+ * not hold these back). A notice is marked sent only after WhatsApp accepts it; failures are retried every minute
+ * (up to 10 times, within 48 hours). Notices for deleted tasks, deactivated people or people without a target are skipped.
+ */
+export async function sendShareNotices(db: DB, deps: NudgeDeps, now: Date, settings: DigestSettings): Promise<number> {
+  const rows = db.prepare(`SELECT * FROM task_share_notices WHERE status = 'pending' ORDER BY id LIMIT 50`).all() as
+    { id: number; task_id: string; person_id: number; kind: 'added' | 'removed'; actor: string; created_at: string; attempts: number }[];
+  const finish = db.prepare(`UPDATE task_share_notices SET status = ?, done_at = ?, last_error = ? WHERE id = ?`);
+  const retry = db.prepare(`UPDATE task_share_notices SET attempts = attempts + 1, last_error = ? WHERE id = ?`);
+  const nowIso = now.toISOString();
+  let sent = 0;
+  for (const n of rows) {
+    if (now.getTime() - Date.parse(n.created_at) > NOTICE_MAX_AGE_MS) { finish.run('failed', nowIso, 'too old', n.id); continue; }
+    const task = getTask(db, n.task_id);
+    const pr = db.prepare(`SELECT * FROM people WHERE id = ?`).get(n.person_id) as PersonDbRow | undefined;
+    const person = pr ? toPerson(pr) : undefined;
+    if (!task || task.deletedAt !== null) { finish.run('skipped', nowIso, 'task deleted', n.id); continue; }
+    if (!person || !person.active) { finish.run('skipped', nowIso, 'person inactive', n.id); continue; }
+    // still on the task for "added" (and still off it for "removed"); a later change may have reversed it
+    const onIt = task.assignees.includes(person.id);
+    if ((n.kind === 'added') !== onIt) { finish.run('skipped', nowIso, 'changed again', n.id); continue; }
+    const t = targetFor(person, settings);
+    if ('skip' in t) { finish.run('skipped', nowIso, t.skip, n.id); log.warn('share notice skipped: no target', { personId: person.id, reason: t.skip }); continue; }
+    const text = noticeMessage(n.kind, actorName(db, n.actor), task, now, t.who);
+    try {
+      if (t.target.type === 'dm') await deps.whatsapp.sendDirectMessage(t.target.chatId, text);
+      else await deps.whatsapp.sendGroupMessage(t.target.chatId, text, t.target.mentions);
+      finish.run('sent', nowIso, null, n.id);
+      sent += 1;
+      log.info('share notice sent', { kind: n.kind, personId: person.id, target: t.target.type });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message.replace(/[\w.+-]+@[\w.-]+/g, '<email>').slice(0, 200) : String(err);
+      if (n.attempts + 1 >= NOTICE_MAX_ATTEMPTS) { finish.run('failed', nowIso, msg, n.id); log.error('share notice gave up', { personId: person.id, err: msg }); }
+      else retry.run(msg, n.id);
+    }
+  }
+  return sent;
 }
