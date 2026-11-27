@@ -16,7 +16,7 @@ interface Owner extends Person { level: 'view' | 'edit' }
 interface Task {
   id: string; ownerPersonId: number; title: string; notes: string; status: 'todo' | 'in_progress' | 'done'; priority: string;
   dueAt: string | null; checklist: { id: string; text: string; done: boolean }[]; snoozedUntil: string | null; completedAt: string | null;
-  assignees: number[]; private: boolean; repeat: RepeatRule | null; repeatOf: string | null; version: number; deleted: boolean; createdAt: string; updatedAt: string;
+  assignees: number[]; private: boolean; images: { id: string }[]; repeat: RepeatRule | null; repeatOf: string | null; version: number; deleted: boolean; createdAt: string; updatedAt: string;
 }
 
 /** A tool-level failure: shown to the model as an error result (isError), never a protocol error. */
@@ -70,10 +70,13 @@ export function createNudgeMcpServer(api: Api, user: SessionUser, opts: { appNam
 
   // ----- calling the Nudge API as this person -----
   async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
+    return (await callRaw(method, path, body)).body as T;
+  }
+  async function callRaw(method: string, path: string, body?: unknown) {
     const url = new URL(path, 'http://x');
     const segments = url.pathname.split('/').slice(2).filter(Boolean).map(decodeURIComponent);
     try {
-      return (await api(user, method, segments, url.searchParams, body)).body as T;
+      return await api(user, method, segments, url.searchParams, body);
     } catch (e) {
       if (e instanceof HttpError || e instanceof StoreError) {
         const fields = e.fields ? ` (${Object.entries(e.fields).map(([k, v]) => `${k}: ${v}`).join('; ')})` : '';
@@ -136,6 +139,7 @@ export function createNudgeMcpServer(api: Api, user: SessionUser, opts: { appNam
       ...(t.private && { private: true }),
       ...(t.repeat && { repeats: repeatLabel(t.repeat) }),
       ...(t.repeatOf && { completedOccurrenceOf: t.repeatOf }),
+      ...(t.images?.length && { photos: t.images.length }),
       ...(t.deleted && { deleted: true }),
       ...(full ? { notes: t.notes, checklist: t.checklist.map((c) => ({ text: c.text, done: c.done })), created: fmtIst(t.createdAt), updated: fmtIst(t.updatedAt) }
         : { ...(t.notes && { notes: t.notes.length > 200 ? `${t.notes.slice(0, 200)}…` : t.notes }), ...(t.checklist.length && { checklist: `${t.checklist.filter((c) => c.done).length}/${t.checklist.length} done` }) }),
@@ -208,14 +212,27 @@ export function createNudgeMcpServer(api: Api, user: SessionUser, opts: { appNam
 
   server.registerTool('get_task', {
     title: 'Get a task',
-    description: 'One task with its notes, checklist, people and recent activity.',
-    inputSchema: z.object({ task_id: z.string().describe('The task id (from list_tasks)') }),
+    description: 'One task with its notes, checklist, people and recent activity. With include_photos, its reference photos are returned as images you can look at (up to 4).',
+    inputSchema: z.object({ task_id: z.string().describe('The task id (from list_tasks)'), include_photos: z.boolean().optional() }),
     annotations: { readOnlyHint: true },
-  }, run(async (a) => {
-    const t = await getTask(a.task_id);
-    const activity = await call<{ at: string; actor: string; action: string }[]>('GET', `/api/app/tasks/${encodeURIComponent(a.task_id)}/activity`);
-    return { ...(await view(t, true)), activity: activity.slice(0, 15).map((x) => ({ at: fmtIst(x.at), by: x.actor, action: x.action })) };
-  }));
+  }, async (a) => {
+    try {
+      const t = await getTask(a.task_id);
+      const activity = await call<{ at: string; actor: string; action: string }[]>('GET', `/api/app/tasks/${encodeURIComponent(a.task_id)}/activity`);
+      const data = { ...(await view(t, true)), activity: activity.slice(0, 15).map((x) => ({ at: fmtIst(x.at), by: x.actor, action: x.action })) };
+      const images: { type: 'image'; data: string; mimeType: string }[] = [];
+      if (a.include_photos) {
+        for (const img of (t.images ?? []).slice(0, 4)) {
+          const r = await callRaw('GET', `/api/app/tasks/${encodeURIComponent(t.id)}/images/${img.id}`);
+          if (r.binary) images.push({ type: 'image', data: r.binary.data.toString('base64'), mimeType: r.binary.type });
+        }
+      }
+      return { content: [{ type: 'text' as const, text: JSON.stringify(data, null, 1) }, ...images] };
+    } catch (e) {
+      if (e instanceof ToolFail) return err(e.message);
+      throw e;
+    }
+  });
 
   server.registerTool('create_task', {
     title: 'Create a task',

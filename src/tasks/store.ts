@@ -37,7 +37,11 @@ export interface TaskRow {
   repeat: RepeatRule | null;
   /** On the done copy of one occurrence: the repeating task it came from. */
   repeatOf: string | null;
+  /** Reference photos (metadata; the bytes are served by GET .../images/:id). */
+  images: TaskImage[];
 }
+
+export interface TaskImage { id: string; width: number | null; height: number | null; createdAt: string }
 
 export interface TaskDbRow {
   id: string; owner_person_id: number; title: string; notes: string; status: TaskStatus; priority: TaskPriority;
@@ -56,22 +60,27 @@ export function toTask(r: TaskDbRow): TaskRow {
     id: r.id, ownerPersonId: r.owner_person_id, title: r.title, notes: r.notes, status: r.status, priority: r.priority,
     dueAt: r.due_at, checklist, snoozedUntil: r.snoozed_until, completedAt: r.completed_at,
     firstAlertSentAt: r.first_alert_sent_at, lastNotifiedAt: r.last_notified_at, createdBy: r.created_by,
-    createdAt: r.created_at, updatedAt: r.updated_at, version: r.version, deletedAt: r.deleted_at, assignees: [], private: r.private === 1, repeat, repeatOf: r.repeat_of ?? null,
+    createdAt: r.created_at, updatedAt: r.updated_at, version: r.version, deletedAt: r.deleted_at, assignees: [], private: r.private === 1, repeat, repeatOf: r.repeat_of ?? null, images: [],
   };
 }
 
-/** Fills `assignees` for the given tasks in one query. */
+/** Fills `assignees` and `images` for the given tasks (one query each per 500 tasks). */
 export function withAssignees(db: DB, tasks: TaskRow[]): TaskRow[] {
   if (tasks.length === 0) return tasks;
   const byTask = new Map<string, number[]>();
+  const imgs = new Map<string, TaskImage[]>();
   const ids = tasks.map((t) => t.id);
   for (let i = 0; i < ids.length; i += 500) {
     const chunk = ids.slice(i, i + 500);
-    const rows = db.prepare(`SELECT task_id, person_id FROM task_assignees WHERE task_id IN (${chunk.map(() => '?').join(',')}) ORDER BY added_at, person_id`)
+    const marks = chunk.map(() => '?').join(',');
+    const rows = db.prepare(`SELECT task_id, person_id FROM task_assignees WHERE task_id IN (${marks}) ORDER BY added_at, person_id`)
       .all(...chunk) as { task_id: string; person_id: number }[];
     for (const r of rows) (byTask.get(r.task_id) ?? byTask.set(r.task_id, []).get(r.task_id)!).push(r.person_id);
+    const irows = db.prepare(`SELECT id, task_id, width, height, created_at FROM task_images WHERE task_id IN (${marks}) AND deleted_at IS NULL ORDER BY created_at, id`)
+      .all(...chunk) as { id: string; task_id: string; width: number | null; height: number | null; created_at: string }[];
+    for (const r of irows) (imgs.get(r.task_id) ?? imgs.set(r.task_id, []).get(r.task_id)!).push({ id: r.id, width: r.width, height: r.height, createdAt: r.created_at });
   }
-  return tasks.map((t) => ({ ...t, assignees: byTask.get(t.id) ?? [] }));
+  return tasks.map((t) => ({ ...t, assignees: byTask.get(t.id) ?? [], images: imgs.get(t.id) ?? [] }));
 }
 
 export const isAssignee = (db: DB, taskId: string, personId: number | null): boolean =>
@@ -410,4 +419,69 @@ export function advanceMissedRepeats(db: DB, now: Date, leadMinutesFor: (ownerPe
     moved += 1;
   }
   return moved;
+}
+
+// ---------- reference photos ----------
+
+export const MAX_TASK_IMAGES = 10;
+export const MAX_IMAGE_BYTES = 700 * 1024;
+const IMAGE_TYPES = {
+  'image/webp': (b: Buffer) => b.subarray(0, 4).toString('latin1') === 'RIFF' && b.subarray(8, 12).toString('latin1') === 'WEBP',
+  'image/jpeg': (b: Buffer) => b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff,
+} as const;
+
+export const imageInputSchema = z.object({
+  data: z.string({ error: 'Add a photo' }),
+  width: z.number().int().min(1).max(10_000).optional(),
+  height: z.number().int().min(1).max(10_000).optional(),
+});
+
+/** A photo changed: the task's version moves on so other devices pull it (and stale edits see a conflict). */
+function touch(db: DB, taskId: string, nowIso: string): void {
+  db.prepare(`UPDATE tasks SET version = version + 1, updated_at = ? WHERE id = ?`).run(nowIso, taskId);
+}
+
+/**
+ * Adds a photo (a data URL, already compressed on the device). Idempotent by `imageId`: uploading the same id again
+ * changes nothing. Checks type, file signature, size and the per-task limit.
+ */
+export function addTaskImage(db: DB, task: TaskRow, imageId: string, input: unknown, actor: string, nowIso: string): TaskRow {
+  const existing = db.prepare(`SELECT task_id FROM task_images WHERE id = ?`).get(imageId) as { task_id: string } | undefined;
+  if (existing) {
+    if (existing.task_id !== task.id) throw new StoreError('validation', 'validation failed', { image: 'That photo belongs to another task' });
+    return task; // already uploaded (a retried request)
+  }
+  const v = parseOrThrow(imageInputSchema, input);
+  const m = /^data:(image\/(?:webp|jpeg));base64,([A-Za-z0-9+/=]+)$/.exec(v.data);
+  if (!m) throw new StoreError('validation', 'validation failed', { image: 'Use a JPEG or WebP photo' });
+  const type = m[1] as keyof typeof IMAGE_TYPES;
+  const bytes = Buffer.from(m[2]!, 'base64');
+  if (bytes.length === 0 || bytes.length > MAX_IMAGE_BYTES) throw new StoreError('validation', 'validation failed', { image: 'The photo is too large' });
+  if (!IMAGE_TYPES[type](bytes)) throw new StoreError('validation', 'validation failed', { image: 'That file is not a valid photo' });
+  if (task.images.length >= MAX_TASK_IMAGES) throw new StoreError('validation', 'validation failed', { image: `A task can have at most ${MAX_TASK_IMAGES} photos` });
+  return db.transaction(() => {
+    db.prepare(`INSERT INTO task_images (id, task_id, type, width, height, bytes, data, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(imageId, task.id, type, v.width ?? null, v.height ?? null, bytes.length, bytes, actor, nowIso);
+    touch(db, task.id, nowIso);
+    addActivity(db, task.id, actor, 'image_add', nowIso, { fields: ['images'], changes: {}, imageId });
+    return getTask(db, task.id)!;
+  })();
+}
+
+/** Removes a photo (idempotent). The row stays as a tombstone without its data. */
+export function removeTaskImage(db: DB, task: TaskRow, imageId: string, actor: string, nowIso: string): TaskRow {
+  const r = db.prepare(`SELECT id FROM task_images WHERE id = ? AND task_id = ? AND deleted_at IS NULL`).get(imageId, task.id);
+  if (!r) return task;
+  return db.transaction(() => {
+    db.prepare(`UPDATE task_images SET deleted_at = ?, data = NULL WHERE id = ?`).run(nowIso, imageId);
+    touch(db, task.id, nowIso);
+    addActivity(db, task.id, actor, 'image_remove', nowIso, { fields: ['images'], changes: {}, imageId });
+    return getTask(db, task.id)!;
+  })();
+}
+
+export function getTaskImage(db: DB, taskId: string, imageId: string): { bytes: Buffer; type: string } | undefined {
+  const r = db.prepare(`SELECT data, type FROM task_images WHERE id = ? AND task_id = ? AND deleted_at IS NULL AND data IS NOT NULL`).get(imageId, taskId) as
+    { data: Buffer; type: string } | undefined;
+  return r ? { bytes: r.data, type: r.type } : undefined;
 }

@@ -644,3 +644,14 @@ label.private-row:has(.switch:disabled) { cursor: default; }
 .day-btn { width: 40px; height: 40px; border-radius: 50%; border: 1px solid var(--outline); background: transparent; color: var(--on-surface); font: inherit; cursor: pointer; }
 .day-btn[aria-pressed="true"] { background: var(--primary); border-color: var(--primary); color: var(--on-primary); }
 #repeat-summary .icon { vertical-align: -2px; }
+/* task photos */
+.photos-block { margin-top: 12px; }
+.photo-strip { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 4px; scrollbar-width: thin; }
+.photo-thumb { flex: none; width: 76px; height: 76px; padding: 0; border: 1px solid var(--outline-variant); border-radius: var(--r-m); overflow: hidden; background: var(--surface-container-high); cursor: pointer; }
+.photo-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.photo-add { flex: none; width: 76px; height: 76px; border: 1.5px dashed var(--outline); border-radius: var(--r-m); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; color: var(--primary); font-size: 11px; cursor: pointer; text-align: center; }
+.photo-add:focus-within { outline: 2px solid var(--primary); outline-offset: 2px; }
+.photo-view .photo-frame { display: grid; place-items: center; padding: 8px 16px 0; }
+.photo-view .photo-frame img { max-width: 100%; max-height: 68dvh; object-fit: contain; border-radius: var(--r-m); background: var(--surface-container-high); }
+.photo-view .sheet-actions { align-items: center; gap: 8px; }
+.nt-notes + div .photo-strip { margin-top: 4px; }

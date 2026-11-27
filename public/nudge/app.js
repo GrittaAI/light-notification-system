@@ -8,7 +8,7 @@ import { DAY_NAMES, nextOccurrence, presetRules, repeatLabel, sameRule } from '.
 import {
   applyActionLocal, applyPushed, calendarMonth, checklistProgress, DAY_MS, dayKey, dayKeyStart, fmtDayKey, shiftMonth, tasksOnDay, diffOutbox, dueChip, enqueue, mergeOutbox, newOwnerIds, fmtDateTime, fmtRelative, fmtTime, groupTasks,
   isoToIstInput, isSnoozed, istAt, istInputToIso, istParts, mergePull, newTask, pendingTaskIds, pruneInvisible, pushOutbox, putBody,
-  reconcileOutbox, toastReplaces, MAX_CHECKLIST,
+  reconcileOutbox, toastReplaces, MAX_CHECKLIST, pendingPhoto,
 } from './sync-core.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -267,6 +267,120 @@ function deleteTask(id) {
   renderDrawerCounts();
   scheduleSync();
 }
+// ---------- task photos ----------
+const MAX_PHOTOS = 10;
+const PHOTO_PX = 1600;
+const PHOTO_MAX = 600 * 1024;
+
+const readAsDataUrl = (blob) => new Promise((resolve, reject) => {
+  const r = new FileReader();
+  r.onload = () => resolve(r.result);
+  r.onerror = () => reject(new Error('Could not read that photo'));
+  r.readAsDataURL(blob);
+});
+async function decodePhoto(file) {
+  if (window.createImageBitmap) {
+    try { return await createImageBitmap(file, { imageOrientation: 'from-image' }); } catch { /* fall back */ }
+  }
+  const img = new Image();
+  img.src = await readAsDataUrl(file);
+  await img.decode();
+  return img;
+}
+/** Shrinks a photo on the device: at most 1600 px on the long side, WebP (JPEG where WebP cannot be made), <= 600 KB. */
+async function compressPhoto(file) {
+  if (!file || !/^image\//.test(file.type)) throw new Error('Choose a photo');
+  if (file.size > 40 * 1024 * 1024) throw new Error('That photo is too large');
+  const src = await decodePhoto(file);
+  const w0 = src.width || src.naturalWidth, h0 = src.height || src.naturalHeight;
+  for (const px of [PHOTO_PX, 1280, 1024]) {
+    const scale = Math.min(1, px / Math.max(w0, h0));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(w0 * scale)); canvas.height = Math.max(1, Math.round(h0 * scale));
+    const g = canvas.getContext('2d');
+    g.imageSmoothingQuality = 'high';
+    g.drawImage(src, 0, 0, canvas.width, canvas.height);
+    for (const [type, qualities] of [['image/webp', [0.82, 0.7, 0.58]], ['image/jpeg', [0.85, 0.72, 0.6]]]) {
+      for (const q of qualities) {
+        const blob = await new Promise((resolve) => canvas.toBlob(resolve, type, q));
+        if (!blob || blob.type !== type) break; // this browser cannot encode this type (Safari: WebP)
+        if (blob.size <= PHOTO_MAX) { if (src.close) src.close(); return { data: await readAsDataUrl(blob), width: canvas.width, height: canvas.height }; }
+      }
+    }
+  }
+  if (src.close) src.close();
+  throw new Error('Could not make that photo small enough');
+}
+/** A photo still waiting to upload shows from the device; otherwise from the server (cached by the service worker). */
+const photoSrc = (taskId, img) => pendingPhoto(S.outbox, img.id) || `/api/app/tasks/${encodeURIComponent(taskId)}/images/${img.id}`;
+
+/** Adds photos to a task: shown at once, uploaded with the next sync (also after coming back online). */
+async function addPhotos(taskId, files) {
+  const list = [...files];
+  let added = 0;
+  for (const file of list) {
+    const cur = S.tasks.get(taskId);
+    if (!cur || !canEditTask(cur) || !S.active) return;
+    if ((cur.images || []).length >= MAX_PHOTOS) { toast(`A task can have up to ${MAX_PHOTOS} photos`, { kind: 'error' }); break; }
+    let p;
+    try { p = await compressPhoto(file); } catch (e) { toast(e.message, { kind: 'error' }); continue; }
+    const imageId = crypto.randomUUID();
+    const now = S.tasks.get(taskId);
+    if (!now) return;
+    mutate({ ...now, images: [...(now.images || []), { id: imageId, width: p.width, height: p.height, createdAt: nowIso() }], updatedAt: nowIso() },
+      { kind: 'image-put', imageId, data: p.data, width: p.width, height: p.height });
+    added += 1;
+  }
+  if (added) toast(added === 1 ? 'Photo added' : `${added} photos added`);
+}
+function removePhoto(taskId, imageId) {
+  const cur = S.tasks.get(taskId);
+  if (!cur || !canEditTask(cur)) return;
+  mutate({ ...cur, images: (cur.images || []).filter((i) => i.id !== imageId), updatedAt: nowIso() }, { kind: 'image-delete', imageId });
+  toast('Photo removed');
+}
+
+/** Thumbnails plus an Add photo button (camera or gallery). `onAdd(files)`, `onOpen(index)`. */
+function photoStrip({ images, srcOf, editable, onAdd, onOpen, inputId }) {
+  const input = editable && h('input', { type: 'file', accept: 'image/*', multiple: true, id: inputId, class: 'sr-only', tabindex: '-1',
+    onchange: (ev) => { const files = [...ev.target.files]; ev.target.value = ''; if (files.length) onAdd(files); } });
+  return h('div', { class: 'photo-strip' },
+    images.map((img, i) => h('button', { type: 'button', class: 'photo-thumb', 'aria-label': `Photo ${i + 1} of ${images.length}`, onclick: () => onOpen(i) },
+      h('img', { src: srcOf(img), alt: '', loading: 'lazy', decoding: 'async' }))),
+    editable && images.length < MAX_PHOTOS && h('label', { class: 'photo-add', for: inputId, title: 'Add photo' }, icon('image-plus'), h('span', {}, 'Add photo'), input),
+    !editable && !images.length && h('span', { class: 'small muted' }, 'No photos'));
+}
+
+/** Full-size view with previous/next and Delete. */
+function photoViewer(images, index, srcOf, onDelete) {
+  let i = index;
+  const content = h('div', { class: 'photo-view' });
+  const close = openSheet(content, { label: 'Photo' });
+  const draw = () => {
+    const img = images[i];
+    fill(content,
+      h('div', { class: 'photo-frame' }, h('img', { src: srcOf(img), alt: `Photo ${i + 1}` })),
+      h('div', { class: 'sheet-actions' },
+        images.length > 1 && h('button', { type: 'button', class: 'icon-btn', 'aria-label': 'Previous photo', disabled: i === 0, onclick: () => { i -= 1; draw(); } }, icon('chevron-left')),
+        images.length > 1 && h('span', { class: 'small muted' }, `${i + 1} / ${images.length}`),
+        images.length > 1 && h('button', { type: 'button', class: 'icon-btn', 'aria-label': 'Next photo', disabled: i === images.length - 1, onclick: () => { i += 1; draw(); } }, icon('chevron-right')),
+        h('span', { class: 'spacer' }),
+        onDelete && h('button', { type: 'button', class: 'btn text danger-text', id: 'photo-delete', onclick: () => { close(); onDelete(img); } }, icon('trash-2'), 'Delete'),
+        h('button', { type: 'button', class: 'btn', onclick: () => close() }, 'Close')));
+  };
+  draw();
+}
+
+/** Appends dictated text to a task's notes (a new line when there is text already). */
+function appendToNotes(id, text, field) {
+  const cur = S.tasks.get(id);
+  if (!cur || !canEditTask(cur)) return;
+  const notes = cur.notes && cur.notes.trim() ? `${cur.notes.replace(/\s+$/, '')}\n${text}` : text;
+  editTask(id, { notes });
+  if (field) { field.value = notes; autoRows(field, 30); }
+  toast('Added to notes');
+}
+
 function markDone(id) {
   if (!S.active) return;
   const t = S.tasks.get(id);
@@ -696,7 +810,19 @@ function newTaskSheet(opts) {
   if (S.ownerId === null || !canEditOwner(S.ownerId)) return;
   if (!opts || opts instanceof Event) opts = {};
   const voice = opts.voice || null;
-  const st = { due: opts.dueIso ? { key: 'pick', iso: opts.dueIso } : null, priority: opts.priority || 'medium', assignees: [], picking: false, repeat: null };
+  const st = { due: opts.dueIso ? { key: 'pick', iso: opts.dueIso } : null, priority: opts.priority || 'medium', assignees: [], picking: false, repeat: null, photos: [] };
+  // photos chosen before the task exists: compressed now, attached right after Add
+  const ntPhotos = h('div', {});
+  const drawPhotos = () => fill(ntPhotos, photoStrip({ images: st.photos, srcOf: (p) => p.data, editable: true, inputId: 'nt-photo-file',
+    onAdd: async (files) => {
+      for (const f of files) {
+        if (st.photos.length >= MAX_PHOTOS) { toast(`A task can have up to ${MAX_PHOTOS} photos`, { kind: 'error' }); break; }
+        try { st.photos.push({ id: crypto.randomUUID(), ...(await compressPhoto(f)) }); } catch (e) { toast(e.message, { kind: 'error' }); }
+      }
+      drawPhotos();
+    },
+    onOpen: (i) => photoViewer(st.photos, i, (p) => p.data, null) }));
+  drawPhotos();
   let repeatPick = null; // the repeat picker (made below; draw() refreshes it when the due time changes)
   const content = h('div', {});
   const close = openSheet(content, { label: 'New task', keepOpen: true });
@@ -760,7 +886,12 @@ function newTaskSheet(opts) {
   const submit = () => {
     const text = title.value.trim();
     if (!text) return;
-    createTask({ title: text, dueAt: st.due ? st.due.iso : null, priority: st.priority, notes: notesIn.value.trim(), assignees: st.assignees, isPrivate: privIn.checked, repeat: st.due ? st.repeat : null });
+    const created = createTask({ title: text, dueAt: st.due ? st.due.iso : null, priority: st.priority, notes: notesIn.value.trim(), assignees: st.assignees, isPrivate: privIn.checked, repeat: st.due ? st.repeat : null });
+    for (const p of created ? st.photos : []) {
+      const cur = S.tasks.get(created.id);
+      mutate({ ...cur, images: [...(cur.images || []), { id: p.id, width: p.width, height: p.height, createdAt: nowIso() }] },
+        { kind: 'image-put', imageId: p.id, data: p.data, width: p.width, height: p.height });
+    }
     close();
     toast(st.due ? `Task added · due ${fmtDateTime(Date.parse(st.due.iso), nowMs())}` : 'Task added');
   };
@@ -776,6 +907,7 @@ function newTaskSheet(opts) {
       voice && !st.due && h('div', { class: 'callout info' }, icon('calendar'), h('span', {}, voice.source === 'fallback' ? 'I could not work out a date. Pick one below, or leave it without a date.' : 'No date was said. Pick one below, or leave it without a date.')),
       title,
       notesIn,
+      ntPhotos,
       h('div', { class: 'stack' }, h('span', { class: 'field-label' }, 'Due'), dueRow, inlinePick),
       h('div', { class: 'stack' }, h('span', { class: 'field-label' }, 'Priority'), prioRow),
       h('div', { class: 'stack' }, h('span', { class: 'field-label' }, 'Repeat'), repeatPick.el),
@@ -831,8 +963,10 @@ async function diagnoseMic() {
   return `Voice input was refused. ${micHelp()} (code: not-allowed)`;
 }
 
-function voiceSheet() {
-  if (!voiceSupported || S.ownerId === null || !canEditOwner(S.ownerId)) return;
+function voiceSheet(opts = {}) {
+  // opts.note = { onText(text) }: dictate into a task's notes instead of creating a task
+  const note = opts.note || null;
+  if (!voiceSupported || (!note && (S.ownerId === null || !canEditOwner(S.ownerId)))) return;
   const content = h('div', { class: 'voice' });
   let rec = null;
   let state = 'listening'; // listening | paused | understanding | closed | error
@@ -847,14 +981,15 @@ function voiceSheet() {
   let sessionStart = 0;
   let sessionHeard = false;
   // Back (or any close) also stops the microphone and drops a pending result
-  const close = openSheet(content, { label: 'Say a task', keepOpen: true, onClose: () => { if (state !== 'closed') { state = 'closed'; stopRec(true); } } });
+  const close = openSheet(content, { label: note ? 'Dictate a note' : 'Say a task', keepOpen: true, onClose: () => { if (state !== 'closed') { state = 'closed'; stopRec(true); } } });
   const live = h('p', { class: 'voice-text', 'aria-live': 'polite' });
   const status = h('p', { class: 'voice-status' }, 'Listening… tap Done when you finish');
   const doneBtn = h('button', { type: 'button', class: 'btn', id: 'voice-done', onclick: () => finish() }, icon('check'), 'Done');
   const orb = h('button', { type: 'button', class: 'voice-orb listening', 'aria-label': 'Done speaking', onclick: () => (state === 'paused' ? resume() : finish()) }, icon('mic'));
   const actions = h('div', { class: 'sheet-actions' }, h('button', { type: 'button', class: 'btn text', onclick: () => cancel() }, 'Cancel'), doneBtn);
-  content.append(...sheetHead('Say a task'), h('div', { class: 'voice-body' }, orb, status, live,
-    h('p', { class: 'voice-hint' }, 'Say the whole task, then tap Done. Try “Demo for Margin Sales tomorrow at 9:30 pm” or “kal shaam 6 baje client call”.')), actions);
+  content.append(...sheetHead(note ? 'Dictate a note' : 'Say a task'), h('div', { class: 'voice-body' }, orb, status, live,
+    h('p', { class: 'voice-hint' }, note ? 'Speak your note, then tap Done. You can check and edit it before it is added.'
+      : 'Say the whole task, then tap Done. Try “Demo for Margin Sales tomorrow at 9:30 pm” or “kal shaam 6 baje client call”.')), actions);
 
   const transcript = () => [...finals, ...sessionFinals, interim].map((x) => x.trim()).filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
   const show = () => { live.textContent = transcript(); doneBtn.disabled = !transcript(); };
@@ -869,13 +1004,13 @@ function voiceSheet() {
     orb.classList.remove('listening', 'muted');
     fill(orb, icon('mic'));
     orb.setAttribute('aria-label', 'Try again');
-    orb.onclick = () => voiceSheet();
+    orb.onclick = () => voiceSheet(opts);
     status.textContent = 'I couldn’t find a task in that. Say what needs doing, like “Call Ravi tomorrow at 10 am”.';
     live.textContent = `“${text}”`;
     fill(actions,
       h('button', { type: 'button', class: 'btn text', onclick: () => cancel() }, 'Cancel'),
       h('button', { type: 'button', class: 'btn text', id: 'voice-use-words', onclick: () => { const l = parseVoiceTask(text, nowMs()); draft(l, text, 'app'); } }, 'Use my words'),
-      h('button', { type: 'button', class: 'btn', id: 'voice-retry', onclick: () => voiceSheet() }, icon('mic'), 'Try again'));
+      h('button', { type: 'button', class: 'btn', id: 'voice-retry', onclick: () => voiceSheet(opts) }, icon('mic'), 'Try again'));
   };
 
   const showError = (msg, retry = true) => {
@@ -883,13 +1018,13 @@ function voiceSheet() {
     stopRec(true);
     orb.classList.remove('listening');
     orb.setAttribute('aria-label', 'Try again');
-    orb.onclick = () => voiceSheet();
+    orb.onclick = () => voiceSheet(opts);
     status.textContent = msg;
     const text = transcript();
     fill(actions, h('button', { type: 'button', class: 'btn text', onclick: () => cancel() }, 'Cancel'),
-      retry && h('button', { type: 'button', class: 'btn tonal', onclick: () => voiceSheet() }, icon('mic'), 'Try again'),
+      retry && h('button', { type: 'button', class: 'btn tonal', onclick: () => voiceSheet(opts) }, icon('mic'), 'Try again'),
       text ? h('button', { type: 'button', class: 'btn', onclick: () => understand(text) }, 'Use what I said')
-        : h('button', { type: 'button', class: 'btn text', onclick: () => { cancel(); newTaskSheet(); } }, 'Type instead'));
+        : h('button', { type: 'button', class: 'btn text', onclick: () => { cancel(); if (!note) newTaskSheet(); } }, note ? 'Close' : 'Type instead'));
   };
 
   const draft = (r, text, source) => {
@@ -898,7 +1033,40 @@ function voiceSheet() {
     newTaskSheet({ title: r.title || text, dueIso: r.dueIso, priority: r.priority, voice: { transcript: text, past: !!r.past, source } });
   };
 
+  /** Note mode: the server tidies the words (when the person's AI wording switch is on), then the person checks them. */
+  async function noteReview(text) {
+    state = 'understanding';
+    stopRec(true);
+    orb.classList.remove('listening');
+    orb.disabled = true;
+    doneBtn.disabled = true;
+    live.textContent = `“${text}”`;
+    let out = text;
+    let how = 'Your exact words.';
+    if (S.online) {
+      status.textContent = 'Tidying…';
+      try {
+        const r = await api('POST', '/api/app/voice-note', { text });
+        out = r.text || text;
+        how = r.source === 'ai' ? 'Spelling and grammar corrected by AI. Edit anything, then add it.' : 'Your exact words (AI wording is off in My nudges).';
+      } catch { how = 'Your exact words (the AI could not be reached).'; }
+    }
+    if (state === 'closed') return;
+    state = 'closed';
+    const box = h('textarea', { class: 'textarea', id: 'note-dictated', rows: '5', maxlength: '10000', 'aria-label': 'Dictated note' });
+    box.value = out;
+    fill(content, ...sheetHead('Add to notes', how),
+      h('div', { class: 'sheet-body' }, box, h('p', { class: 'small muted' }, `Heard: “${text}”`)),
+      h('div', { class: 'sheet-actions' },
+        h('button', { type: 'button', class: 'btn text', onclick: () => close() }, 'Cancel'),
+        h('button', { type: 'button', class: 'btn tonal', onclick: () => { close(); voiceSheet(opts); } }, icon('mic'), 'Again'),
+        h('button', { type: 'button', class: 'btn', id: 'note-add', onclick: () => { const v = box.value.trim(); close(); if (v) note.onText(v); } }, icon('check'), 'Add')));
+    autoRows(box, 10);
+    box.focus();
+  }
+
   async function understand(text) {
+    if (note) return noteReview(text);
     state = 'understanding';
     stopRec(true);
     orb.classList.remove('listening');
@@ -1501,7 +1669,8 @@ function section(key, title, tasks, cls, collapsible) {
 
 function homeListKey() {
   const rows = ownerTasks().map((t) => [t.id, t.title, t.status, t.priority, t.dueAt, t.snoozedUntil, t.completedAt, (t.assignees || []).join('.'),
-    (t.checklist || []).map((c) => (c.done ? 1 : 0)).join('')].join('\u0001'));
+    (t.checklist || []).map((c) => (c.done ? 1 : 0)).join(''), t.private ? 1 : 0, t.repeat ? JSON.stringify(t.repeat) : '', (t.images || []).length,
+    t.version === 0 ? 1 : 0].join('\u0001'));
   return JSON.stringify([rows, S.ownerId, S.showDone, S.homeView, S.cal, S.loaded, S.online, S.me && S.me.personId,
     route().name === 'task' ? route().id : null, Math.floor(nowMs() / 60_000), canEditOwner(S.ownerId)]);
 }
@@ -1603,6 +1772,7 @@ function taskRow(t) {
     t.dueAt && done && h('span', { class: 'meta' }, icon('check'), `Done ${t.completedAt ? fmtDateTime(Date.parse(t.completedAt), now) : ''}`.trim()),
     isSnoozed(t, now) && h('span', { class: 'meta' }, icon('alarm-clock'), `Snoozed · ${fmtTime(Date.parse(t.snoozedUntil))}`),
     prog && h('span', { class: 'meta' }, icon('list-checks'), `${prog.done}/${prog.total}`),
+    (t.images || []).length > 0 && h('span', { class: 'meta' }, icon('image'), String(t.images.length)),
     t.repeat && h('span', { class: 'meta' }, icon('repeat'), repeatLabel(t.repeat)),
     t.private && h('span', { class: 'meta' }, icon('lock'), 'Private'),
     shared && h('span', { class: 'meta' }, icon('users'), `with ${firstName(personLite(others[0]).name)}${others.length > 1 ? ` +${others.length - 1}` : ''}`),
@@ -1701,6 +1871,7 @@ function renderTask(id) {
   notes.addEventListener('blur', catchUp);
   title.addEventListener('blur', catchUp);
 
+  refs.photos = h('div', { class: 'photos-block' });
   refs.checklist = h('div', {});
   refs.clAdd = h('input', { type: 'text', maxlength: '300', placeholder: 'Add a step', 'aria-label': 'New checklist item', disabled: !editable,
     onkeydown: (ev) => {
@@ -1741,7 +1912,10 @@ function renderTask(id) {
         h('label', { class: 'list-item two private-row', for: 'task-private' }, h('span', { class: 'li-lead' }, icon('lock')),
           h('span', { class: 'li-body' }, h('span', { class: 'li-head' }, 'Private'), h('span', { class: 'li-sub' }, refs.privSub)), h('span', { class: 'li-trail' }, refs.privIn)),
         listItem({ lead: owner ? avatar(owner, 'sm') : h('span', { class: 'avatar sm' }, '?'), head: 'List', sub: h('span', { class: 'li-val' }, owner ? (owner.id === myOwnerId() ? 'My tasks' : owner.name) : 'Unknown') })),
-      h('div', {}, h('div', { class: 'block-label' }, icon('pencil', 'sm'), 'Notes'), notes),
+      h('div', {}, h('div', { class: 'block-label' }, icon('pencil', 'sm'), 'Notes', h('span', { class: 'spacer' }),
+        editable && voiceSupported && h('button', { type: 'button', class: 'icon-btn tonal', id: 'notes-mic', 'aria-label': 'Dictate a note', title: 'Dictate a note',
+          onclick: () => voiceSheet({ note: { onText: (txt) => appendToNotes(id, txt, notes) } }) }, icon('mic', 'sm'))),
+        notes, refs.photos),
       h('div', {}, h('div', { class: 'block-label' }, icon('list-checks', 'sm'), 'Checklist', h('span', { class: 'spacer' }), refs.clNote),
         h('div', { class: 'card' }, refs.checklist, refs.clAddRow)),
       h('div', {}, h('div', { class: 'block-label' }, icon('history', 'sm'), 'Activity'), h('div', { class: 'card' }, refs.activity))),
@@ -1877,6 +2051,14 @@ function refreshTaskPage(id, force) {
   refs.privSub.textContent = t.private ? 'Only the people on it and the superadmin can see it' : canSetPrivate(t.ownerPersonId) ? 'Off: others with access to this list can see it' : 'Off';
   const peopleKey = [t.ownerPersonId, ...(t.assignees || [])].join('.');
   if (refs.peopleKey !== peopleKey) { refs.peopleKey = peopleKey; drawPeople(t, refs); }
+  const photoKey = JSON.stringify((t.images || []).map((i) => [i.id, !!pendingPhoto(S.outbox, i.id)])) + '|' + canEditTask(t);
+  if (force || refs.photoKey !== photoKey) {
+    refs.photoKey = photoKey;
+    const imgs = t.images || [];
+    const srcOf = (img) => photoSrc(id, img);
+    fill(refs.photos, photoStrip({ images: imgs, srcOf, editable: canEditTask(t), inputId: 'task-photo-file', onAdd: (files) => addPhotos(id, files),
+      onOpen: (i) => photoViewer(imgs, i, srcOf, canEditTask(t) ? (img) => removePhoto(id, img.id) : null) }));
+  }
   const clKey = JSON.stringify(t.checklist || []) + '|' + canEditTask(t);
   if (force || (refs.clKey !== clKey && !refs.checklist.contains(focused))) { refs.clKey = clKey; renderChecklist(id, refs); }
   updateTaskPageState(id);
@@ -1900,6 +2082,7 @@ const ACTIVITY = {
   create: ['plus', 'Created'], done: ['circle-check-big', 'Marked done'], reopen: ['rotate-ccw', 'Reopened'], snooze: ['alarm-clock', 'Snoozed'],
   unsnooze: ['bell', 'Snooze cleared'], delete: ['trash-2', 'Deleted'], undelete: ['rotate-ccw', 'Restored'], update: ['pencil', 'Edited'],
   repeat_done: ['circle-check-big', 'Done'], repeat_skip: ['repeat', 'Missed'], repeat_undo: ['rotate-ccw', 'Done undone'],
+  image_add: ['image', 'Added a photo'], image_remove: ['image', 'Removed a photo'],
 };
 function activityText(a) {
   const d = a.details || {};

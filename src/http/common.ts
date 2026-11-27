@@ -29,7 +29,7 @@ export interface ApiResult {
   status: number;
   body: unknown;
   /** Raw bytes instead of JSON (the QR image). */
-  binary?: { type: string; data: Buffer };
+  binary?: { type: string; data: Buffer; /** Cache-Control (default no-store). */ cache?: string };
 }
 
 /** `cache` is an optional Cache-Control value (index.html is always no-store). */
@@ -50,13 +50,13 @@ export function sendJson(res: http.ServerResponse, status: number, body: unknown
 
 export function sendResult(res: http.ServerResponse, result: ApiResult, extra: http.OutgoingHttpHeaders = {}): void {
   if (result.binary) {
-    res.writeHead(result.status, { 'Content-Type': result.binary.type, 'Content-Length': result.binary.data.length, 'Cache-Control': 'no-store', ...extra });
+    res.writeHead(result.status, { 'Content-Type': result.binary.type, 'Content-Length': result.binary.data.length, 'Cache-Control': result.binary.cache ?? 'no-store', 'X-Content-Type-Options': 'nosniff', ...extra });
     return void res.end(result.binary.data);
   }
   sendJson(res, result.status, result.body, extra);
 }
 
-export function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
+export function readJsonBody(req: http.IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const tooLarge = () => {
       req.removeAllListeners('data');
@@ -64,14 +64,14 @@ export function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
       reject(new HttpError(413, 'request body too large'));
     };
     const declared = Number(req.headers['content-length']);
-    if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) return tooLarge();
+    if (Number.isFinite(declared) && declared > maxBytes) return tooLarge();
     const chunks: Buffer[] = [];
     let size = 0;
     let overflow = false;
     req.on('data', (c: Buffer) => {
       if (overflow) return;
       size += c.length;
-      if (size > MAX_BODY_BYTES) {
+      if (size > maxBytes) {
         overflow = true;
         chunks.length = 0;
         return tooLarge();

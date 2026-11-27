@@ -179,6 +179,15 @@ export function enqueue(outbox, op) {
     if (last && last.kind === 'action' && last.action === op.action && op.action !== 'snooze' && !op.copyId) return outbox;
     return [...outbox, entry];
   }
+  // task photos: the compressed photo travels in the entry (so it shows and uploads even after a reload offline)
+  if (op.kind === 'image-put') {
+    return [...outbox, { seq, taskId: op.taskId, kind: 'image-put', imageId: op.imageId, data: op.data, width: op.width, height: op.height }];
+  }
+  if (op.kind === 'image-delete') {
+    // removing a photo that was never uploaded: just forget the upload
+    if (outbox.some((e) => e.kind === 'image-put' && e.imageId === op.imageId)) return outbox.filter((e) => !(e.kind === 'image-put' && e.imageId === op.imageId));
+    return [...outbox, { seq, taskId: op.taskId, kind: 'image-delete', imageId: op.imageId }];
+  }
   if (op.kind === 'delete') {
     const kept = outbox.filter((e) => e.taskId !== op.taskId || (e.kind === 'put' && e.isCreate));
     return [...kept, { seq, taskId: op.taskId, kind: 'delete' }];
@@ -191,10 +200,11 @@ export const dropTask = (outbox, taskId) => outbox.filter((e) => e.taskId !== ta
 
 /** Per-entry persistence: what to put and which seqs to delete to turn `prev` into `next`. */
 export function diffOutbox(prev, next) {
-  const before = new Map(prev.map((e) => [e.seq, JSON.stringify(e)]));
+  // the same object is unchanged (cheap check first: photo entries carry large data URLs)
+  const before = new Map(prev.map((e) => [e.seq, e]));
   const after = new Set(next.map((e) => e.seq));
   return {
-    put: next.filter((e) => before.get(e.seq) !== JSON.stringify(e)),
+    put: next.filter((e) => { const b = before.get(e.seq); return b !== e && (!b || JSON.stringify(b) !== JSON.stringify(e)); }),
     remove: prev.filter((e) => !after.has(e.seq)).map((e) => e.seq),
   };
 }
@@ -228,8 +238,18 @@ export function requestFor(entry, baseVersion) {
         : entry.action === 'undo-done' ? { copyId: entry.copyId } : {};
     return { method: 'POST', path: `/api/app/tasks/${id}/${entry.action}`, body };
   }
+  if (entry.kind === 'image-put') {
+    return { method: 'PUT', path: `/api/app/tasks/${id}/images/${entry.imageId}`, body: { data: entry.data, ...(entry.width && { width: entry.width, height: entry.height }) } };
+  }
+  if (entry.kind === 'image-delete') return { method: 'DELETE', path: `/api/app/tasks/${id}/images/${entry.imageId}`, body: undefined };
   return { method: 'DELETE', path: `/api/app/tasks/${id}`, body: undefined };
 }
+
+/** The data URL of a photo still waiting to upload (shown instead of the server copy), or null. */
+export const pendingPhoto = (outbox, imageId) => {
+  const e = outbox.find((x) => x.kind === 'image-put' && x.imageId === imageId);
+  return e ? e.data : null;
+};
 
 /**
  * Pushes the outbox in order through `send(request) -> { status, body }` (it throws on a network failure).
@@ -292,6 +312,11 @@ export async function pushOutbox(outbox, send) {
       break;
     } else if (entry.kind === 'delete' && status === 404) {
       applied.push({ taskId: entry.taskId, kind: 'delete', task: null }); // already gone
+      queue = queue.slice(1);
+    } else if (entry.kind === 'image-put' || entry.kind === 'image-delete') {
+      // a photo that can never be stored (too large, over the limit, task gone): drop only that photo, keep the task's edits
+      const why = (res.body && res.body.fields && res.body.fields.image) || (res.body && res.body.error) || `HTTP ${status}`;
+      rejected.push({ taskId: entry.taskId, status, error: `photo not saved: ${why}`, imageId: entry.imageId, photo: true });
       queue = queue.slice(1);
     } else {
       rejected.push({ taskId: entry.taskId, status, error: (res.body && res.body.error) || `HTTP ${status}` });
@@ -400,7 +425,7 @@ export function toastReplaces(newKind, existingKind) {
 /** A new local task (version 0 = not on the server yet). */
 export function newTask({ id, ownerPersonId, title, dueAt = null, priority = 'medium', notes = '', assignees = [], isPrivate = false, repeat = null, createdBy = '' }, nowIso) {
   return {
-    private: !!isPrivate, repeat: dueAt ? repeat : null, repeatOf: null,
+    private: !!isPrivate, repeat: dueAt ? repeat : null, repeatOf: null, images: [],
     assignees: [...new Set(assignees)].filter((p) => p !== ownerPersonId),
     id, ownerPersonId, title, notes: String(notes || '').slice(0, 10_000), status: 'todo', priority, dueAt, checklist: [], snoozedUntil: null,
     completedAt: null, lastNotifiedAt: null, createdBy, createdAt: nowIso, updatedAt: nowIso, version: 0, deleted: false,

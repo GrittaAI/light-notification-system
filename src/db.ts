@@ -188,6 +188,23 @@ CREATE INDEX IF NOT EXISTS idx_tasks_owner_status ON tasks (owner_person_id, sta
 CREATE INDEX IF NOT EXISTS idx_tasks_due ON tasks (due_at);
 CREATE INDEX IF NOT EXISTS idx_tasks_updated ON tasks (updated_at);
 
+-- Reference photos on a task (compressed on the device: WebP/JPEG, max 1600 px, <= 700 KB; up to 10 per task).
+-- id is chosen by the app (UUID v4) so an upload queued offline is idempotent. A removed photo keeps its row
+-- (deleted_at) without the data.
+CREATE TABLE IF NOT EXISTS task_images (
+  id         TEXT PRIMARY KEY,
+  task_id    TEXT NOT NULL,
+  type       TEXT NOT NULL,
+  width      INTEGER,
+  height     INTEGER,
+  bytes      INTEGER NOT NULL,
+  data       BLOB,
+  created_by TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  deleted_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_task_images_task ON task_images (task_id);
+
 -- Shared tasks: people on a task besides its owner. Each has their own nudge state, so everyone is nudged
 -- separately (own channel, timing, quiet hours). Re-arming a task clears first_alert_sent_at here too.
 CREATE TABLE IF NOT EXISTS task_assignees (

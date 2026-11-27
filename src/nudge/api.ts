@@ -22,7 +22,7 @@ import { disconnect, listConnections } from '../mcp/oauth.js';
 const log = logger.child({ module: 'nudge-api' });
 const TEST_NUDGE_COOLDOWN_MS = 30_000;
 import {
-  applyAction, assignedTaskIds, completeOccurrence, getTask, undoOccurrence, listActivity, listAssigned, listTasks, parseTaskInput, publicTask, saveTask, snoozeSchema,
+  addTaskImage, applyAction, assignedTaskIds, completeOccurrence, getTask, getTaskImage, removeTaskImage, undoOccurrence, listActivity, listAssigned, listTasks, parseTaskInput, publicTask, saveTask, snoozeSchema,
   type TaskRow, UUID_V4,
 } from '../tasks/store.js';
 
@@ -38,6 +38,7 @@ export interface NudgeApiDeps {
 }
 
 const VOICE_PER_MIN = 20;
+const voiceNoteSchema = z.object({ text: z.string({ error: 'say something first' }).trim().min(1, 'say something first').max(4000, 'that was too long; try a shorter note') });
 const doneSchema = z.object({
   copyId: z.string().regex(UUID_V4, 'copyId must be a UUID v4').optional(),
   occurrence: z.string().refine((v) => !Number.isNaN(Date.parse(v)), 'occurrence must be a date-time').transform((v) => new Date(v).toISOString()).optional(),
@@ -97,6 +98,25 @@ export function createNudgeApi(deps: NudgeApiDeps) {
     } catch (err) {
       log.warn('voice parse failed', { err: err instanceof Error ? err.message : String(err) });
       throw new HttpError(502, 'could not understand that automatically');
+    }
+  }
+  /** Dictated notes: the AI corrects the wording (the person's AI wording switch decides whether the app asks). */
+  async function voiceNote(user: SessionUser, body: unknown): Promise<ApiResult> {
+    const { text } = parseOrThrow(voiceNoteSchema, body);
+    // the person's "AI corrects the wording" switch: off = their exact words (no AI call)
+    const me = user.personId === null ? undefined : getPerson(db, user.personId);
+    if (me && !me.voiceTidy) return ok({ text, source: 'words' });
+    if (!deps.voiceLlm?.tidyNote) throw new HttpError(503, 'smart voice understanding is not set up on this server');
+    const nowMs = clock().getTime();
+    const recent = (voiceHits.get(user.email) ?? []).filter((t) => nowMs - t < 60_000);
+    if (recent.length >= VOICE_PER_MIN) throw new HttpError(429, 'too many voice requests; wait a minute');
+    recent.push(nowMs);
+    voiceHits.set(user.email, recent);
+    try {
+      return ok({ text: await deps.voiceLlm.tidyNote(text), source: 'ai' });
+    } catch (err) {
+      log.warn('voice note tidy failed', { err: err instanceof Error ? err.message : String(err) });
+      throw new HttpError(502, 'could not tidy that automatically');
     }
   }
   const isSuperEmail = (email: string) => email.toLowerCase() === deps.env.SUPERADMIN_EMAIL.toLowerCase();
@@ -202,6 +222,20 @@ export function createNudgeApi(deps: NudgeApiDeps) {
     if (!id) return undefined;
     if (segments.length === 3 && method === 'PUT') return putTask(user, id, body);
     if (segments.length === 3 && method === 'GET') return ok(publicTask(taskFor(user, id, false)));
+    // reference photos: anyone who can see the task can view them, anyone who can edit it can add or remove them
+    if (segments.length === 5 && action === 'images') {
+      const imageId = segments[4]!;
+      if (!UUID_V4.test(imageId)) throw new HttpError(404, 'not found');
+      if (method === 'GET') {
+        const task = taskFor(user, id, false);
+        const img = getTaskImage(db, task.id, imageId);
+        if (!img) throw new HttpError(404, 'not found');
+        // the id never points at other bytes, so it can be cached for good (private: per signed-in person)
+        return { status: 200, body: null, binary: { type: img.type, data: img.bytes, cache: 'private, max-age=31536000, immutable' } };
+      }
+      if (method === 'PUT') return ok(publicTask(addTaskImage(db, taskFor(user, id, true), imageId, body, user.email, clock().toISOString())));
+      if (method === 'DELETE') return ok(publicTask(removeTaskImage(db, taskFor(user, id, true), imageId, user.email, clock().toISOString())));
+    }
     if (segments.length === 3 && method === 'DELETE') {
       const task = taskFor(user, id, true, true); // deleting twice is fine
       // a shared task is deleted for everyone: only those who can edit the owner's list may do it
@@ -552,6 +586,7 @@ export function createNudgeApi(deps: NudgeApiDeps) {
         else if (sub === 'nudge-preview' && segments[2] === 'send' && method === 'POST' && segments.length === 3) result = await sendPreview(user, body);
         else if (sub === 'voice-parse' && method === 'POST' && segments.length === 2) result = await voiceParse(user, body);
         else if (sub === 'voice-parse' && method === 'GET' && segments.length === 2) result = ok({ ai: !!deps.voiceLlm });
+        else if (sub === 'voice-note' && method === 'POST' && segments.length === 2) result = await voiceNote(user, body);
         else if (sub === 'team' && method === 'GET' && segments.length === 2) {
           // everyone you can put on a shared task: active team members (names and pictures only)
           if (user.personId === null && !isAdmin(user)) throw new HttpError(403, 'Create your task list first');

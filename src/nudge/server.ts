@@ -108,7 +108,9 @@ export function createNudgeServer(deps: NudgeServerDeps): http.Server {
         res.end(img.bytes);
         return;
       }
-      const body = method === 'GET' || method === 'HEAD' ? undefined : await readJsonBody(req);
+      // a task photo upload (a compressed photo as a data URL, <= 700 KB) may be larger than ordinary requests
+      const photo = method === 'PUT' && segments[0] === 'app' && segments[1] === 'tasks' && segments[3] === 'images';
+      const body = method === 'GET' || method === 'HEAD' ? undefined : await readJsonBody(req, photo ? 1024 * 1024 : undefined);
       const result = await api(user, method, segments, url.searchParams, body);
       // A sliding member session that was just extended gets a fresh cookie lifetime.
       sendResult(res, result, user.refreshedCookie ? { 'Set-Cookie': user.refreshedCookie } : {});

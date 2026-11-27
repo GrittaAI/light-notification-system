@@ -38,9 +38,11 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
   // profile pictures: the URL changes with the picture (?v=), so a cached copy is always right and works offline
-  if (url.pathname.startsWith('/api/app/avatars/')) {
+  // task photos too: a photo id never points at other bytes, so a cached copy is always right (and works offline)
+  const photo = /^\/api\/app\/tasks\/[^/]+\/images\/[^/]+$/.test(url.pathname);
+  if (url.pathname.startsWith('/api/app/avatars/') || photo) {
     event.respondWith((async () => {
-      const cache = await caches.open('nudge-avatars');
+      const cache = await caches.open(photo ? 'nudge-photos' : 'nudge-avatars');
       const hit = await cache.match(req);
       if (hit) return hit;
       const res = await fetch(req);

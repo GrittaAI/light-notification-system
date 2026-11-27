@@ -21,7 +21,17 @@ export interface VoiceResult {
 export interface VoiceLlm {
   /** `tidy`: also correct and tidy the task wording (per-person setting, on by default). */
   parse(text: string, now: Date, opts?: { tidy?: boolean }): Promise<VoiceResult>;
+  /** A dictated note with spelling, grammar and punctuation fixed (same language, nothing added). */
+  tidyNote?(text: string): Promise<string>;
 }
+
+/** The prompt for dictated notes: correct, never rewrite or add. */
+export const NOTE_PROMPT = [
+  'You clean up a dictated note for a to-do app. The speaker is in India and may mix English and Hindi (Hinglish, in Latin or Devanagari script).',
+  'Fix spelling, grammar, punctuation and capitalisation, remove filler ("umm", "uh", repeated words), and split it into short sentences or lines where natural.',
+  'Keep the speaker\'s language: English stays English, Hinglish stays Hinglish in Latin script; never translate. Keep every fact, name, number and date exactly. Never add anything that was not said, never answer or comment.',
+  'Reply with ONLY the cleaned note text, no quotes, no preface.',
+].join('\n');
 
 export interface VoiceLlmConfig {
   baseUrl: string;
@@ -89,30 +99,43 @@ export function createVoiceLlm(cfg: VoiceLlmConfig): VoiceLlm {
   const doFetch = cfg.fetch ?? fetch;
   const url = `${cfg.baseUrl.replace(/\/+$/, '')}/chat/completions`;
   const isNvidia = /(^|\.)nvidia\.com$/i.test(new URL(cfg.baseUrl).hostname);
+  /** One chat completion; returns the reply text. The spoken text is never logged. */
+  async function chat(system: string, text: string, maxTokens: number): Promise<string> {
+    const started = Date.now();
+    const res = await doFetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.apiKey}`, Accept: 'application/json' },
+      body: JSON.stringify({
+        model: cfg.model,
+        temperature: 0,
+        max_tokens: maxTokens,
+        messages: [{ role: 'system', content: system }, { role: 'user', content: text }],
+        // NVIDIA-hosted reasoning models (Nemotron) otherwise spend the whole budget "thinking" and return no
+        // content. Only sent to NVIDIA: other OpenAI-compatible APIs may reject unknown fields.
+        ...(isNvidia && { chat_template_kwargs: { enable_thinking: false } }),
+      }),
+      signal: AbortSignal.timeout(cfg.timeoutMs ?? 10_000),
+    });
+    if (!res.ok) {
+      log.warn('voice model request failed', { status: res.status, ms: Date.now() - started });
+      throw new Error(`model HTTP ${res.status}`);
+    }
+    const body = (await res.json()) as { choices?: { message?: { content?: string } }[] };
+    const content = body.choices?.[0]?.message?.content;
+    if (typeof content !== 'string' || !content.trim()) throw new Error('empty model reply (is it a reasoning model with thinking on?)');
+    return content;
+  }
   return {
+    async tidyNote(text) {
+      const started = Date.now();
+      const out = (await chat(NOTE_PROMPT, text, 1500)).trim().replace(/^["'“]+|["'”]+$/g, '').trim();
+      if (!out) throw new Error('empty note');
+      log.info('voice note tidied by model', { ms: Date.now() - started, chars: text.length });
+      return out.slice(0, 10_000);
+    },
     async parse(text, now, opts) {
       const started = Date.now();
-      const res = await doFetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.apiKey}`, Accept: 'application/json' },
-        body: JSON.stringify({
-          model: cfg.model,
-          temperature: 0,
-          max_tokens: 300,
-          messages: [{ role: 'system', content: systemPrompt(opts?.tidy ?? true) }, { role: 'user', content: text }],
-          // NVIDIA-hosted reasoning models (Nemotron) otherwise spend the whole budget "thinking" and return no
-          // content. Only sent to NVIDIA: other OpenAI-compatible APIs may reject unknown fields.
-          ...(isNvidia && { chat_template_kwargs: { enable_thinking: false } }),
-        }),
-        signal: AbortSignal.timeout(cfg.timeoutMs ?? 10_000),
-      });
-      if (!res.ok) {
-        log.warn('voice model request failed', { status: res.status, ms: Date.now() - started });
-        throw new Error(`model HTTP ${res.status}`);
-      }
-      const body = (await res.json()) as { choices?: { message?: { content?: string } }[] };
-      const content = body.choices?.[0]?.message?.content;
-      if (typeof content !== 'string' || !content.trim()) throw new Error('empty model reply (is it a reasoning model with thinking on?)');
+      const content = await chat(systemPrompt(opts?.tidy ?? true), text, 300);
       const result = toResult(extractJson(content));
       log.info('voice task parsed by model', { ms: Date.now() - started, chars: text.length, hasWhen: result.when !== null, unclear: result.unclear });
       return result;
