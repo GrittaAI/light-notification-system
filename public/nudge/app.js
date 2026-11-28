@@ -2141,11 +2141,6 @@ function renderTask(id) {
   refs.clAddRow = h('label', { class: 'cl-add' }, icon('plus'), refs.clAdd);
   refs.clNote = h('span', { class: 'small muted' });
   refs.activity = h('ul', { class: 'timeline' });
-  refs.doneBtn = h('button', { type: 'button', class: 'btn big', disabled: !editable, onclick: () => {
-    const cur = S.tasks.get(id);
-    if (cur.status === 'done') actOn(id, 'reopen'); else markDone(id);
-  } });
-  refs.snoozeBtn = h('button', { type: 'button', class: 'btn tonal big', disabled: !editable, onclick: () => snoozeSheet(id) }, icon('alarm-clock'), 'Snooze');
 
   const more = h('button', { type: 'button', class: 'icon-btn', 'aria-label': 'Delete task', title: 'Delete task', disabled: !canDeleteTask(t),
     onclick: () => confirmDelete(id, () => { location.hash = '#/'; }) }, icon('trash-2'));
@@ -2194,7 +2189,8 @@ function renderTask(id) {
       h('div', {}, h('div', { class: 'block-label' }, icon('list-checks', 'sm'), 'Checklist', h('span', { class: 'spacer' }), refs.clNote),
         h('div', { class: 'card' }, refs.checklist, refs.clAddRow))),
       h('div', { class: 'tab-panel', id: 'panel-activity', role: 'tabpanel', 'aria-labelledby': 'tab-activity' }, h('div', { class: 'card' }, refs.activity))),
-    editable && h('div', { class: 'detail-actions' }, refs.snoozeBtn, refs.doneBtn));
+    // no big Snooze / Mark as done buttons (too easy to tap by accident): swipe the task in the list, or use the status bar or the ⋮ menu
+  );
   taskPage = { id, refs, editable, mount };
   showTab(startTab);
   refreshTaskPage(id, true);
@@ -2318,13 +2314,6 @@ function refreshTaskPage(id, force) {
   if (refs.prioIcon.dataset.p !== t.priority) { refs.prioIcon.dataset.p = t.priority; clear(refs.prioIcon).append(icon('flag', `p-${t.priority}-c`)); }
   const snoozed = isSnoozed(t, now);
   refs.snoozeVal.textContent = snoozed ? `Until ${fmtDateTime(Date.parse(t.snoozedUntil), now)}` : t.status === 'done' ? 'Completed' : 'Not snoozed';
-  refs.snoozeBtn.hidden = t.status === 'done';
-  const doneKey = t.status === 'done' ? 'done' : 'open';
-  if (refs.doneBtn.dataset.s !== doneKey) {
-    refs.doneBtn.dataset.s = doneKey;
-    clear(refs.doneBtn).append(icon(t.status === 'done' ? 'rotate-ccw' : 'circle-check-big'), t.status === 'done' ? 'Reopen' : 'Mark as done');
-    refs.doneBtn.className = 'btn big' + (t.status === 'done' ? ' tonal' : '');
-  }
   refs.privIn.checked = !!t.private;
   refs.privSub.textContent = t.private ? 'Only the people on it and the superadmin can see it' : canSetPrivate(t.ownerPersonId) ? 'Off: others with access to this list can see it' : 'Off';
   const peopleKey = [t.ownerPersonId, ...(t.assignees || [])].join('.');
