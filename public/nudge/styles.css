@@ -687,3 +687,9 @@ label.private-row:has(.switch:disabled) { cursor: default; }
 .task-last-update { display: block; font-size: 13px; color: var(--outline); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
 .meta.upd-new { color: var(--primary); font-weight: 500; }
 .link-btn.muted { color: var(--on-surface-variant); }
+/* task page tabs: swiping slides the next tab in */
+.tab-panel.slide-from-right { animation: tab-in-right .2s var(--ease, ease-out); }
+.tab-panel.slide-from-left { animation: tab-in-left .2s var(--ease, ease-out); }
+@keyframes tab-in-right { from { opacity: .3; transform: translateX(32px); } to { opacity: 1; transform: none; } }
+@keyframes tab-in-left { from { opacity: .3; transform: translateX(-32px); } to { opacity: 1; transform: none; } }
+@media (prefers-reduced-motion: reduce) { .tab-panel.slide-from-right, .tab-panel.slide-from-left { animation: none; } }

@@ -269,6 +269,20 @@ function deleteTask(id) {
 }
 // ---------- task updates (posts with author and time, replies) ----------
 let lastTab = { id: null, tab: null }; // the tab last shown on the task page (kept while you stay on that task)
+let tabSwipeInstalled = false;
+/** One listener for the whole screen (a short tab leaves empty space below it): swipes go to the open task page. */
+function installTabSwipe() {
+  if (tabSwipeInstalled) return;
+  tabSwipeInstalled = true;
+  // only touches that start on the task page (on a wide screen the list beside it keeps its own row swipes)
+  document.addEventListener('touchstart', (ev) => {
+    if (!taskPage || !taskPage.tabSwipe || !document.contains(taskPage.mount) || !(ev.target instanceof Node)) return;
+    // phone: the task page is the whole screen (also the empty space below a short tab); wide screen: only the task side
+    if (layout() === 'large' && !taskPage.mount.contains(ev.target)) return;
+    taskPage.tabSwipe.start(ev);
+  }, { passive: true });
+  document.addEventListener('touchend', (ev) => { if (taskPage && taskPage.tabSwipe) taskPage.tabSwipe.end(ev); }, { passive: true });
+}
 const updCount = (list) => (list || []).reduce((n, u) => n + 1 + (u.replies || []).length, 0);
 const postedAt = (iso) => { const ms = Date.parse(iso); const now = nowMs(); return `${fmtRelative(ms, now)} · ${fmtDateTime(ms, now)}`; };
 function enqueueOnly(op) {
@@ -2150,12 +2164,47 @@ function renderTask(id) {
   refs.feed = h('div', { class: 'upd-feed' });
   refs.updCount = h('span', { class: 'tab-count' });
   refs.panelUpdates = h('div', { class: 'tab-panel stack', id: 'panel-updates', role: 'tabpanel', 'aria-labelledby': 'tab-updates' }, !t.repeatOf && updateComposer(id), refs.feed);
-  const showTab = (k) => {
+  const TAB_ORDER = ['updates', 'details', 'activity'];
+  const showTab = (k, from) => {
+    const prev = lastTab.id === id ? lastTab.tab : null;
     lastTab = { id, tab: k };
     refs.tabBtns.forEach((b) => b.setAttribute('aria-selected', String(b.id === 'tab-' + k)));
-    for (const p of mount.querySelectorAll('.tab-panel')) p.hidden = p.id !== 'panel-' + k;
+    for (const p of mount.querySelectorAll('.tab-panel')) {
+      p.hidden = p.id !== 'panel-' + k;
+      p.classList.remove('slide-from-left', 'slide-from-right');
+    }
+    // a swipe slides the new tab in from the side it came from
+    if (from === 'swipe' && prev && prev !== k) {
+      const panel = mount.querySelector('#panel-' + k);
+      if (panel) { void panel.offsetWidth; panel.classList.add(TAB_ORDER.indexOf(k) > TAB_ORDER.indexOf(prev) ? 'slide-from-right' : 'slide-from-left'); }
+    }
     if (k === 'updates') { markUpdatesSeen(id); drawFeed(id); }
   };
+  // swipe left/right anywhere on the page body to move between tabs
+  const tabSwipe = (() => {
+    let sx = 0, sy = 0, st = 0, ok = false;
+    return {
+      start: (ev) => {
+        const tch = ev.touches[0];
+        const el = ev.target instanceof Element ? ev.target : null;
+        // not from text fields, sliders, horizontally scrolling strips, or the screen edges (the system Back gesture)
+        ok = ev.touches.length === 1 && !!tch && tch.clientX > 24 && tch.clientX < window.innerWidth - 24
+          && !(el && el.closest('input, textarea, select, .photo-strip, [contenteditable="true"], .backdrop, .sheet, .drawer, .toast'));
+        if (ok) { sx = tch.clientX; sy = tch.clientY; st = Date.now(); }
+      },
+      end: (ev) => {
+        if (!ok) return;
+        ok = false;
+        const tch = ev.changedTouches[0];
+        if (!tch) return;
+        const dx = tch.clientX - sx, dy = tch.clientY - sy;
+        if (Math.abs(dx) < 60 || Math.abs(dx) < Math.abs(dy) * 1.5 || Date.now() - st > 800) return; // a scroll or a slow drag
+        const cur = TAB_ORDER.indexOf(lastTab.id === id ? lastTab.tab : startTab);
+        const next = TAB_ORDER[cur + (dx < 0 ? 1 : -1)];
+        if (next) { showTab(next, 'swipe'); refs.tabBar.scrollIntoView({ block: 'nearest' }); }
+      },
+    };
+  })();
   refs.tabBtns = [['updates', 'Updates'], ['details', 'Details'], ['activity', 'Activity']].map(([k, l]) =>
     h('button', { type: 'button', role: 'tab', id: 'tab-' + k, 'aria-controls': 'panel-' + k, onclick: () => showTab(k) }, l, k === 'updates' && refs.updCount));
   refs.tabBar = h('div', { class: 'tabs', role: 'tablist', 'aria-label': 'Task sections' }, refs.tabBtns);
@@ -2191,7 +2240,8 @@ function renderTask(id) {
       h('div', { class: 'tab-panel', id: 'panel-activity', role: 'tabpanel', 'aria-labelledby': 'tab-activity' }, h('div', { class: 'card' }, refs.activity))),
     // no big Snooze / Mark as done buttons (too easy to tap by accident): swipe the task in the list, or use the status bar or the ⋮ menu
   );
-  taskPage = { id, refs, editable, mount };
+  taskPage = { id, refs, editable, mount, tabSwipe };
+  installTabSwipe();
   showTab(startTab);
   refreshTaskPage(id, true);
   autoRows(title);
