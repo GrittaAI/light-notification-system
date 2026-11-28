@@ -295,6 +295,12 @@ export async function runTaskNudges(db: DB, deps: NudgeDeps, now: Date = new Dat
     } catch (err) {
       log.error('sending share notices failed', { err });
     }
+    // new task updates and replies: a direct message to everyone involved (own guard as well)
+    try {
+      await sendUpdateNotices(db, deps, now);
+    } catch (err) {
+      log.error('sending update notices failed', { err });
+    }
     const tasksByOwner = new Map<number, TaskRow[]>();
     const rows = db
       .prepare(
@@ -461,6 +467,60 @@ export async function sendShareNotices(db: DB, deps: NudgeDeps, now: Date, setti
     } catch (err) {
       const msg = err instanceof Error ? err.message.replace(/[\w.+-]+@[\w.-]+/g, '<email>').slice(0, 200) : String(err);
       if (n.attempts + 1 >= NOTICE_MAX_ATTEMPTS) { finish.run('failed', nowIso, msg, n.id); log.error('share notice gave up', { personId: person.id, err: msg }); }
+      else retry.run(msg, n.id);
+    }
+  }
+  return sent;
+}
+
+// ---------- task updates: a direct message to everyone involved ----------
+
+const UPDATE_TEXT_MAX = 700;
+
+/** The direct message for a new update or reply. Private tasks never show their title or the text. */
+export function updateMessage(u: { authorName: string; body: string; isReply: boolean; photos: number }, task: Pick<TaskRow, 'title' | 'private'>): string {
+  const who = oneLine(u.authorName);
+  if (task.private) return [`*${who} ${u.isReply ? 'replied on' : 'posted an update on'} a private task*`, '', 'Open Pushup Nudge to read it.'].join('\n');
+  const text = u.body.length > UPDATE_TEXT_MAX ? `${u.body.slice(0, UPDATE_TEXT_MAX)}…` : u.body;
+  const lines = [`*${who} ${u.isReply ? 'replied' : 'posted an update'}*`, `*${oneLine(task.title)}*`, '', text];
+  if (u.photos) lines.push('', `_${u.photos === 1 ? '1 photo' : `${u.photos} photos`} in the app_`);
+  return lines.join('\n');
+}
+
+/**
+ * Sends queued update notices as direct WhatsApp messages (to the person's number, whatever their usual target),
+ * right away. Marked sent only after WhatsApp accepts; failures retry every minute (up to 10 times within 48 hours).
+ * Skipped when the update or task was deleted, the person is inactive, has no number, or is no longer on the task.
+ */
+export async function sendUpdateNotices(db: DB, deps: NudgeDeps, now: Date): Promise<number> {
+  const rows = db.prepare(
+    `SELECT n.id, n.person_id, n.created_at, n.attempts, u.id AS update_id, u.task_id, u.parent_id, u.author_name, u.body, u.deleted_at
+     FROM task_update_notices n JOIN task_updates u ON u.id = n.update_id WHERE n.status = 'pending' ORDER BY n.id LIMIT 50`,
+  ).all() as { id: number; person_id: number; created_at: string; attempts: number; update_id: string; task_id: string; parent_id: string | null; author_name: string; body: string; deleted_at: string | null }[];
+  const finish = db.prepare(`UPDATE task_update_notices SET status = ?, done_at = ?, last_error = ? WHERE id = ?`);
+  const retry = db.prepare(`UPDATE task_update_notices SET attempts = attempts + 1, last_error = ? WHERE id = ?`);
+  const nowIso = now.toISOString();
+  let sent = 0;
+  for (const n of rows) {
+    if (now.getTime() - Date.parse(n.created_at) > NOTICE_MAX_AGE_MS) { finish.run('failed', nowIso, 'too old', n.id); continue; }
+    if (n.deleted_at) { finish.run('skipped', nowIso, 'update deleted', n.id); continue; }
+    const task = getTask(db, n.task_id);
+    if (!task || task.deletedAt !== null) { finish.run('skipped', nowIso, 'task deleted', n.id); continue; }
+    const pr = db.prepare(`SELECT * FROM people WHERE id = ?`).get(n.person_id) as PersonDbRow | undefined;
+    const person = pr ? toPerson(pr) : undefined;
+    if (!person || !person.active) { finish.run('skipped', nowIso, 'person inactive', n.id); continue; }
+    if (person.id !== task.ownerPersonId && !task.assignees.includes(person.id)) { finish.run('skipped', nowIso, 'no longer on the task', n.id); continue; }
+    if (!person.whatsapp) { finish.run('skipped', nowIso, 'no whatsapp number', n.id); continue; }
+    const photos = (db.prepare(`SELECT COUNT(*) AS c FROM task_images WHERE update_id = ? AND deleted_at IS NULL`).get(n.update_id) as { c: number }).c;
+    const text = updateMessage({ authorName: n.author_name, body: n.body, isReply: !!n.parent_id, photos }, task);
+    try {
+      await deps.whatsapp.sendDirectMessage(`${person.whatsapp}@c.us`, text);
+      finish.run('sent', nowIso, null, n.id);
+      sent += 1;
+      log.info('update notice sent', { personId: person.id, reply: !!n.parent_id });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message.replace(/[\w.+-]+@[\w.-]+/g, '<email>').slice(0, 200) : String(err);
+      if (n.attempts + 1 >= NOTICE_MAX_ATTEMPTS) { finish.run('failed', nowIso, msg, n.id); log.error('update notice gave up', { personId: person.id, err: msg }); }
       else retry.run(msg, n.id);
     }
   }

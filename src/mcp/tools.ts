@@ -224,7 +224,12 @@ export function createNudgeMcpServer(api: Api, user: SessionUser, opts: { appNam
     try {
       const t = await getTask(a.task_id);
       const activity = await call<{ at: string; actor: string; action: string }[]>('GET', `/api/app/tasks/${encodeURIComponent(a.task_id)}/activity`);
-      const data = { ...(await view(t, true)), activity: activity.slice(0, 15).map((x) => ({ at: fmtIst(x.at), by: x.actor, action: x.action })) };
+      const ups = await call<{ id: string; authorName: string; body: string; createdAt: string; replies: { authorName: string; body: string; createdAt: string }[] }[]>('GET', `/api/app/tasks/${encodeURIComponent(t.id)}/updates`);
+      const data = {
+        ...(await view(t, true)),
+        updates: ups.slice(0, 15).map((u) => ({ id: u.id, by: u.authorName, at: fmtIst(u.createdAt), text: u.body, ...(u.replies.length && { replies: u.replies.map((r) => ({ by: r.authorName, at: fmtIst(r.createdAt), text: r.body })) }) })),
+        activity: activity.slice(0, 15).map((x) => ({ at: fmtIst(x.at), by: x.actor, action: x.action })),
+      };
       const images: { type: 'image'; data: string; mimeType: string }[] = [];
       if (a.include_photos) {
         for (const img of (t.images ?? []).slice(0, 4)) {
@@ -238,6 +243,16 @@ export function createNudgeMcpServer(api: Api, user: SessionUser, opts: { appNam
       throw e;
     }
   });
+
+  server.registerTool('post_update', {
+    title: 'Post an update on a task',
+    description: 'Posts a progress update (or a reply to one, with reply_to = its id) on a task, as the signed-in person. Everyone involved in the task gets it as a direct WhatsApp message. Anyone who can see the task may post.',
+    inputSchema: z.object({ task_id: z.string(), text: z.string().min(1).max(5000), reply_to: z.string().optional().describe('The update id to reply to (from get_task)') }),
+  }, run(async (a) => {
+    const ups = await call<{ id: string; authorName: string; body: string; createdAt: string }[]>('PUT', `/api/app/tasks/${encodeURIComponent(a.task_id)}/updates/${crypto.randomUUID()}`,
+      { body: a.text, ...(a.reply_to && { parentId: a.reply_to }) });
+    return { posted: true, latest: ups.slice(0, 3).map((u) => ({ id: u.id, by: u.authorName, at: fmtIst(u.createdAt), text: u.body })) };
+  }));
 
   server.registerTool('create_task', {
     title: 'Create a task',

@@ -18,6 +18,7 @@ import { getTaskSettings, setTaskSettings } from '../tasks/settings.js';
 import { logger } from '../logger.js';
 import type { WhatsApp } from '../whatsapp.js';
 import { disconnect, listConnections } from '../mcp/oauth.js';
+import { deleteUpdate, editUpdate, listUpdates, postUpdate, seen, updateSummaries } from '../tasks/updates.js';
 
 const log = logger.child({ module: 'nudge-api' });
 const TEST_NUDGE_COOLDOWN_MS = 30_000;
@@ -133,6 +134,12 @@ export function createNudgeApi(deps: NudgeApiDeps) {
   const canViewTask = (user: SessionUser, task: TaskRow) => privateOk(user, task) && (canView(db, user, task.ownerPersonId) || onTask(user, task));
   const canEditTask = (user: SessionUser, task: TaskRow) => privateOk(user, task) && (canEdit(db, user, task.ownerPersonId) || onTask(user, task));
 
+  /** Adds each task's updates summary for this viewer (count, how many they have not seen, the latest). */
+  function withSummary<T extends { id: string; deleted?: boolean }>(user: SessionUser, tasks: T[]): (T & { updates?: unknown })[] {
+    const sums = updateSummaries(db, tasks.filter((t) => !t.deleted && 'title' in t).map((t) => t.id), user);
+    return tasks.map((t) => ('title' in t ? { ...t, updates: sums.get(t.id) ?? { count: 0, unseen: 0, last: null } } : t));
+  }
+
   /** Loads a task the actor may see (404 otherwise, so existence is not leaked) and, if `edit`, may change (403). */
   function taskFor(user: SessionUser, id: string, edit: boolean, allowDeleted = !edit): TaskRow {
     const task = getTask(db, id);
@@ -215,14 +222,36 @@ export function createNudgeApi(deps: NudgeApiDeps) {
     // that cached the task before it was made private drops it (no title or other details are sent).
     // (the lists above are already ones this user may see; only the private rule is left to check)
     const out = tasks.flatMap((t) => (privateOk(user, t) ? [publicTask(t)] : since ? [{ id: t.id, deleted: true }] : []));
-    return ok({ serverTime, tasks: out, assigned });
+    return ok({ serverTime, tasks: withSummary(user, out), assigned });
   }
 
   function taskRoutes(user: SessionUser, method: string, segments: string[], body: unknown): ApiResult | undefined {
     const [, , id, action] = segments;
     if (!id) return undefined;
     if (segments.length === 3 && method === 'PUT') return putTask(user, id, body);
-    if (segments.length === 3 && method === 'GET') return ok(publicTask(taskFor(user, id, false)));
+    if (segments.length === 3 && method === 'GET') return ok(withSummary(user, [publicTask(taskFor(user, id, false))])[0]);
+    // updates (posts and replies): anyone who can see the task reads and posts; authors edit or delete their own
+    if (segments.length === 4 && action === 'updates' && method === 'GET') return ok(listUpdates(db, taskFor(user, id, false).id));
+    if (segments.length === 4 && action === 'updates-seen' && method === 'POST') {
+      const task = taskFor(user, id, false);
+      if (user.personId !== null) seen(db, task.id, user.personId, clock().toISOString());
+      return ok({ ok: true });
+    }
+    if (segments.length === 5 && action === 'updates') {
+      const updateId = segments[4]!;
+      if (!UUID_V4.test(updateId)) throw new HttpError(404, 'not found');
+      const task = taskFor(user, id, false);
+      const nowIso = clock().toISOString();
+      const who = { email: user.email, superadmin: user.role === 'superadmin' };
+      if (method === 'PUT') {
+        const mine = db.prepare(`SELECT author, body FROM task_updates WHERE id = ? AND task_id = ? AND deleted_at IS NULL`).get(updateId, task.id) as { author: string; body: string } | undefined;
+        const text = (body as { body?: unknown } | null)?.body;
+        if (mine && typeof text === 'string' && text.trim() !== mine.body) editUpdate(db, task, updateId, body, who, nowIso);
+        else postUpdate(db, task, updateId, body, { email: user.email, name: user.name, personId: user.personId }, nowIso);
+        return ok(listUpdates(db, task.id));
+      }
+      if (method === 'DELETE') { deleteUpdate(db, task, updateId, who, nowIso); return ok(listUpdates(db, task.id)); }
+    }
     // reference photos: anyone who can see the task can view them, anyone who can edit it can add or remove them
     if (segments.length === 5 && action === 'images') {
       const imageId = segments[4]!;
@@ -234,7 +263,11 @@ export function createNudgeApi(deps: NudgeApiDeps) {
         // the id never points at other bytes, so it can be cached for good (private: per signed-in person)
         return { status: 200, body: null, binary: { type: img.type, data: img.bytes, cache: 'private, max-age=31536000, immutable' } };
       }
-      if (method === 'PUT') return ok(publicTask(addTaskImage(db, taskFor(user, id, true), imageId, body, user.email, clock().toISOString())));
+      if (method === 'PUT') {
+        // a photo on one's own update needs only view access (anyone who sees the task can post); a task photo needs edit
+        const forUpdate = !!(body && typeof body === 'object' && (body as { updateId?: unknown }).updateId);
+        return ok(publicTask(addTaskImage(db, taskFor(user, id, !forUpdate), imageId, body, user.email, clock().toISOString())));
+      }
       if (method === 'DELETE') return ok(publicTask(removeTaskImage(db, taskFor(user, id, true), imageId, user.email, clock().toISOString())));
     }
     if (segments.length === 3 && method === 'DELETE') {

@@ -8,7 +8,7 @@ import { DAY_NAMES, nextOccurrence, presetRules, repeatLabel, sameRule } from '.
 import {
   applyActionLocal, applyPushed, calendarMonth, checklistProgress, DAY_MS, dayKey, dayKeyStart, fmtDayKey, shiftMonth, tasksOnDay, diffOutbox, dueChip, enqueue, mergeOutbox, newOwnerIds, fmtDateTime, fmtRelative, fmtTime, groupTasks,
   isoToIstInput, isSnoozed, istAt, istInputToIso, istParts, mergePull, newTask, pendingTaskIds, pruneInvisible, pushOutbox, putBody,
-  reconcileOutbox, toastReplaces, MAX_CHECKLIST, pendingPhoto,
+  reconcileOutbox, toastReplaces, MAX_CHECKLIST, pendingPhoto, pendingUpdates,
 } from './sync-core.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -165,7 +165,7 @@ async function api(method, path, body) {
 const S = {
   me: null, tasks: new Map(), owners: [], outbox: [], meta: {}, ownerId: null,
   online: navigator.onLine, syncing: false, syncAgain: false, loaded: false, forceFull: false, storageOk: true,
-  showDone: false, active: true, epoch: 0, wiping: false,
+  showDone: false, active: true, epoch: 0, wiping: false, updates: new Map(), // taskId -> its updates (newest first)
   homeView: store.get('nudge.view') === 'calendar' ? 'calendar' : 'list', cal: null, // 'list' | 'calendar'; cal = { year, month, sel: 'YYYY-MM-DD' } (IST)
 };
 let writeChain = Promise.resolve();
@@ -267,6 +267,166 @@ function deleteTask(id) {
   renderDrawerCounts();
   scheduleSync();
 }
+// ---------- task updates (posts with author and time, replies) ----------
+let lastTab = { id: null, tab: null }; // the tab last shown on the task page (kept while you stay on that task)
+const updCount = (list) => (list || []).reduce((n, u) => n + 1 + (u.replies || []).length, 0);
+const postedAt = (iso) => { const ms = Date.parse(iso); const now = nowMs(); return `${fmtRelative(ms, now)} · ${fmtDateTime(ms, now)}`; };
+function enqueueOnly(op) {
+  if (!S.active) return;
+  persist({ ...setOutbox(enqueue(S.outbox, op)) });
+  renderStatus();
+  scheduleSync();
+}
+async function cachedUpdates(id) {
+  if (S.updates.has(id)) return;
+  try { const c = await idb.getMeta('upd:' + id); if (c && !S.updates.has(id)) S.updates.set(id, c); } catch { /* no storage */ }
+}
+async function loadUpdates(id) {
+  await cachedUpdates(id);
+  drawFeed(id);
+  if (!S.online) return;
+  try {
+    const list = await api('GET', `/api/app/tasks/${encodeURIComponent(id)}/updates`);
+    S.updates.set(id, list);
+    persist({ meta: { ['upd:' + id]: list } });
+    drawFeed(id);
+  } catch { /* offline: the cached feed stays */ }
+}
+let updRefreshAt = 0;
+function refreshUpdatesIfChanged(id) {
+  const t = S.tasks.get(id);
+  if (!t || !t.updates || !S.online || Date.now() - updRefreshAt < 3000) return;
+  if (updCount(S.updates.get(id)) !== t.updates.count) { updRefreshAt = Date.now(); loadUpdates(id); }
+}
+/** The person opened the Updates tab: nothing there is "new" any more. */
+function markUpdatesSeen(id) {
+  const t = S.tasks.get(id);
+  if (t && t.updates && t.updates.unseen) {
+    const nt = { ...t, updates: { ...t.updates, unseen: 0 } };
+    S.tasks.set(id, nt);
+    persist({ tasks: { put: [nt] } });
+    renderHomeList();
+  }
+  if (S.online) api('POST', `/api/app/tasks/${encodeURIComponent(id)}/updates-seen`, {}).catch(() => {});
+}
+/** Posts an update (or a reply), offline-first; photos follow it in the queue. */
+function postUpdate(taskId, text, parentId, photos = []) {
+  const updateId = crypto.randomUUID();
+  enqueueOnly({ taskId, kind: 'update-put', updateId, body: text, parentId: parentId || null });
+  for (const p of photos) enqueueOnly({ taskId, kind: 'image-put', imageId: p.id, data: p.data, width: p.width, height: p.height, updateId });
+  drawFeed(taskId);
+}
+/** The feed: posts waiting to be sent first, then the server's (newest first), each with its replies. */
+function feedItems(taskId) {
+  const me = S.me || {};
+  const mine = { authorName: me.name || 'You', author: me.email, authorPersonId: myOwnerId() };
+  const server = (S.updates.get(taskId) || []).map((u) => ({ ...u, replies: [...(u.replies || [])] }));
+  const queued = pendingUpdates(S.outbox, taskId);
+  const photosOf = (updateId) => S.outbox.filter((e) => e.kind === 'image-put' && e.updateId === updateId).map((e) => ({ id: e.imageId, data: e.data }));
+  const edits = new Map(queued.map((e) => [e.updateId, e]));
+  const deleted = new Set(S.outbox.filter((e) => e.taskId === taskId && e.kind === 'update-delete').map((e) => e.updateId));
+  const known = new Set(server.flatMap((u) => [u.id, ...u.replies.map((r) => r.id)]));
+  const apply = (u) => (edits.has(u.id) ? { ...u, body: edits.get(u.id).body, pending: true } : u);
+  let list = server.filter((u) => !deleted.has(u.id)).map((u) => ({ ...apply(u), replies: u.replies.filter((r) => !deleted.has(r.id)).map(apply) }));
+  const fresh = queued.filter((e) => !known.has(e.updateId)).map((e) => ({ id: e.updateId, parentId: e.parentId, body: e.body, ...mine, createdAt: null, pending: true, images: [], localPhotos: photosOf(e.updateId), replies: [] }));
+  for (const r of fresh.filter((x) => x.parentId)) { const p = list.find((u) => u.id === r.parentId); if (p) p.replies.push(r); }
+  list = [...fresh.filter((x) => !x.parentId).reverse(), ...list];
+  return list;
+}
+function updatePhotos(taskId, u) {
+  const imgs = [...(u.localPhotos || []).map((p) => ({ id: p.id, src: p.data })), ...(u.images || []).map((i) => ({ id: i.id, src: photoSrc(taskId, i) }))];
+  if (!imgs.length) return null;
+  const srcOf = (i) => i.src;
+  return h('div', { class: 'photo-strip upd-photos' }, imgs.map((img, i) => h('button', { type: 'button', class: 'photo-thumb', 'aria-label': `Photo ${i + 1} of ${imgs.length}`,
+    onclick: () => photoViewer(imgs, i, srcOf, null) }, h('img', { src: img.src, alt: '', loading: 'lazy' }))));
+}
+const canChangeUpdate = (u) => !!S.me && (u.author === S.me.email || S.me.role === 'superadmin');
+function updateCard(taskId, u, isReply) {
+  const card = h(isReply ? 'div' : 'article', { class: isReply ? 'upd-reply' : 'upd-card', 'data-id': u.id });
+  const person = u.authorPersonId ? personLite(u.authorPersonId) : { id: 0, name: u.authorName, avatarAt: null };
+  const name = u.author && S.me && u.author === S.me.email ? 'You' : u.authorName;
+  const body = h('p', { class: 'upd-text' }, u.body);
+  const edit = () => {
+    const box = h('textarea', { class: 'textarea', rows: '3', maxlength: '5000', 'aria-label': 'Edit update' });
+    box.value = u.body;
+    body.replaceWith(h('div', { class: 'stack upd-edit' }, box, h('div', { class: 'row' }, h('span', { class: 'spacer' }),
+      h('button', { type: 'button', class: 'btn text', onclick: () => drawFeed(taskId) }, 'Cancel'),
+      h('button', { type: 'button', class: 'btn', onclick: () => { const v = box.value.trim(); if (v && v !== u.body) enqueueOnly({ taskId, kind: 'update-put', updateId: u.id, body: v }); drawFeed(taskId); } }, 'Save'))));
+    autoRows(box, 12);
+    box.focus();
+  };
+  const del = () => {
+    const content = h('div', {});
+    const close = openSheet(content, { label: 'Delete update' });
+    content.append(...sheetHead('Delete this update?', isReply ? 'The reply is removed for everyone.' : 'The update and its replies are removed for everyone.'),
+      h('div', { class: 'sheet-actions' }, h('button', { type: 'button', class: 'btn text', onclick: close }, 'Cancel'),
+        h('button', { type: 'button', class: 'btn danger', id: 'upd-delete-yes', onclick: () => { close(); enqueueOnly({ taskId, kind: 'update-delete', updateId: u.id }); drawFeed(taskId); toast('Update deleted'); } }, 'Delete')));
+  };
+  const replyBox = h('div', { class: 'upd-reply-box', hidden: true });
+  const openReply = () => {
+    const box = h('textarea', { class: 'textarea', rows: '2', maxlength: '5000', placeholder: 'Write a reply…', 'aria-label': 'Reply' });
+    const send = h('button', { type: 'button', class: 'btn', disabled: true, onclick: () => { const v = box.value.trim(); if (!v) return; postUpdate(taskId, v, u.id); } }, 'Reply');
+    box.addEventListener('input', () => { send.disabled = !box.value.trim(); autoRows(box, 8); });
+    fill(replyBox, box, h('div', { class: 'row' }, h('span', { class: 'spacer' }), h('button', { type: 'button', class: 'btn text', onclick: () => { replyBox.hidden = true; } }, 'Cancel'), send));
+    replyBox.hidden = false;
+    box.focus();
+  };
+  fill(card,
+    h('header', { class: 'upd-head' }, avatar(person, isReply ? 'xs' : 'sm'),
+      h('div', { class: 'upd-who' }, h('strong', {}, name), h('span', { class: 'small muted' }, u.pending ? 'Sending…' : postedAt(u.createdAt), u.editedAt && !u.pending ? ' · edited' : ''))),
+    body,
+    updatePhotos(taskId, u),
+    !isReply && (u.replies || []).length > 0 && h('div', { class: 'upd-replies' }, u.replies.map((r) => updateCard(taskId, r, true))),
+    h('footer', { class: 'upd-foot' },
+      !isReply && !u.pending && h('button', { type: 'button', class: 'link-btn', onclick: openReply }, 'Reply'),
+      canChangeUpdate(u) && !u.pending && h('button', { type: 'button', class: 'link-btn muted', onclick: edit }, 'Edit'),
+      canChangeUpdate(u) && h('button', { type: 'button', class: 'link-btn muted', onclick: del }, 'Delete')),
+    !isReply && replyBox);
+  return card;
+}
+function drawFeed(taskId) {
+  if (!taskPage || taskPage.id !== taskId || !taskPage.refs.feed) return;
+  const { refs } = taskPage;
+  const items = feedItems(taskId);
+  if (refs.updCount) { const n = updCount(items); refs.updCount.textContent = n ? String(n) : ''; }
+  fill(refs.feed, items.length ? items.map((u) => updateCard(taskId, u, false))
+    : h('div', { class: 'empty small-empty' }, h('p', { class: 'muted' }, S.updates.has(taskId) || !S.online ? 'No updates yet. Post the first one: progress, decisions, questions.' : 'Loading updates…')));
+}
+/** The writing box: text, photos (up to 4), the mic, Post. */
+function updateComposer(taskId) {
+  const st = { photos: [] };
+  const box = h('textarea', { class: 'upd-input', id: 'upd-text', rows: '2', maxlength: '5000', placeholder: 'Write an update…', 'aria-label': 'Write an update' });
+  const postBtn = h('button', { type: 'button', class: 'btn', id: 'upd-post', disabled: true }, 'Post');
+  const photosEl = h('div', {});
+  const sync = () => { postBtn.disabled = !box.value.trim(); };
+  const drawPhotos = () => fill(photosEl, st.photos.length ? h('div', { class: 'photo-strip upd-photos' }, st.photos.map((p, i) => h('button', { type: 'button', class: 'photo-thumb', 'aria-label': `Remove photo ${i + 1}`,
+    onclick: () => { st.photos.splice(i, 1); drawPhotos(); } }, h('img', { src: p.data, alt: '' })))) : null);
+  const fileIn = h('input', { type: 'file', accept: 'image/*', multiple: true, id: 'upd-photo-file', class: 'sr-only', tabindex: '-1', onchange: async (ev) => {
+    const files = [...ev.target.files]; ev.target.value = '';
+    for (const f of files) {
+      if (st.photos.length >= 4) { toast('An update can have up to 4 photos', { kind: 'error' }); break; }
+      try { st.photos.push({ id: crypto.randomUUID(), ...(await compressPhoto(f)) }); } catch (e) { toast(e.message, { kind: 'error' }); }
+    }
+    drawPhotos();
+  } });
+  box.addEventListener('input', () => { autoRows(box, 10); sync(); });
+  postBtn.addEventListener('click', () => {
+    const text = box.value.trim();
+    if (!text) return;
+    postUpdate(taskId, text, null, st.photos);
+    box.value = ''; st.photos = []; autoRows(box, 10); drawPhotos(); sync();
+    toast(S.online ? 'Update posted' : 'Update saved; it will post when you are online');
+  });
+  return h('div', { class: 'upd-composer' },
+    h('div', { class: 'upd-compose-row' }, meAvatar('sm'), box),
+    photosEl,
+    h('div', { class: 'row upd-tools' },
+      h('label', { class: 'icon-btn tonal', for: 'upd-photo-file', title: 'Add photo', 'aria-label': 'Add photo' }, icon('image-plus', 'sm'), fileIn),
+      voiceSupported && h('button', { type: 'button', class: 'icon-btn tonal', id: 'upd-mic', 'aria-label': 'Dictate the update', title: 'Dictate',
+        onclick: () => voiceSheet({ note: { label: 'Add to the update', onText: (txt) => { box.value = box.value.trim() ? `${box.value.replace(/\s+$/, '')} ${txt}` : txt; autoRows(box, 10); sync(); } } }) }, icon('mic', 'sm')),
+      h('span', { class: 'spacer' }), postBtn));
+}
+
 // ---------- task photos ----------
 const MAX_PHOTOS = 10;
 const PHOTO_PX = 1600;
@@ -666,6 +826,7 @@ async function doSync() {
     if (!S.owners.some((o) => o.id === S.ownerId)) chooseOwner();
     if (ownersChanged) view.shellKey = null; // the drawer lists the owners: rebuild it
     S.loaded = true;
+    if (taskPage) refreshUpdatesIfChanged(taskPage.id); // someone posted on the open task: fetch the feed
   } catch (e) {
     if (e.status === 401 && !stale()) signedOut('Your session expired. Sign in to continue; your changes are kept.');
     else if (!e.network) console.error('sync failed', e);
@@ -679,6 +840,7 @@ function applyPushResults(result) {
   const puts = [];
   const removes = [];
   for (const item of result.applied) {
+    if (Array.isArray(item.updates)) { S.updates.set(item.taskId, item.updates); persist({ meta: { ['upd:' + item.taskId]: item.updates } }); drawFeed(item.taskId); }
     const r = applyPushed(item, S.tasks.get(item.taskId), pend.has(item.taskId));
     if (r.put) { S.tasks.set(r.put.id, r.put); puts.push(r.put); }
     if (r.remove) { S.tasks.delete(r.remove); removes.push(r.remove); }
@@ -1141,7 +1303,7 @@ function voiceSheet(opts = {}) {
     state = 'closed';
     const box = h('textarea', { class: 'textarea', id: 'note-dictated', rows: '5', maxlength: '10000', 'aria-label': 'Dictated note' });
     box.value = out;
-    fill(content, ...sheetHead('Add to notes', how),
+    fill(content, ...sheetHead(note.label || 'Add to notes', how),
       h('div', { class: 'sheet-body' }, box, h('p', { class: 'small muted' }, `Heard: “${text}”`)),
       h('div', { class: 'sheet-actions' },
         h('button', { type: 'button', class: 'btn text', onclick: () => close() }, 'Cancel'),
@@ -1756,7 +1918,7 @@ function section(key, title, tasks, cls, collapsible) {
 function homeListKey() {
   const rows = ownerTasks().map((t) => [t.id, t.title, t.status, t.priority, t.dueAt, t.snoozedUntil, t.completedAt, (t.assignees || []).join('.'),
     (t.checklist || []).map((c) => (c.done ? 1 : 0)).join(''), t.private ? 1 : 0, t.repeat ? JSON.stringify(t.repeat) : '', (t.images || []).length,
-    t.version === 0 ? 1 : 0].join('\u0001'));
+    t.version === 0 ? 1 : 0, t.updates ? `${t.updates.count}/${t.updates.unseen}/${t.updates.last ? t.updates.last.at : ''}` : ''].join('\u0001'));
   return JSON.stringify([rows, S.ownerId, S.showDone, S.homeView, S.cal, S.loaded, S.online, S.me && S.me.personId,
     route().name === 'task' ? route().id : null, Math.floor(nowMs() / 60_000), canEditOwner(S.ownerId)]);
 }
@@ -1859,6 +2021,8 @@ function taskRow(t) {
     isSnoozed(t, now) && h('span', { class: 'meta' }, icon('alarm-clock'), `Snoozed · ${fmtTime(Date.parse(t.snoozedUntil))}`),
     prog && h('span', { class: 'meta' }, icon('list-checks'), `${prog.done}/${prog.total}`),
     (t.images || []).length > 0 && h('span', { class: 'meta' }, icon('image'), String(t.images.length)),
+    t.updates && t.updates.count > 0 && h('span', { class: 'meta' + (t.updates.unseen ? ' upd-new' : '') }, icon('message-circle'),
+      `${t.updates.count} update${t.updates.count === 1 ? '' : 's'}${t.updates.unseen ? ` · ${t.updates.unseen} new` : ''}`),
     t.repeat && h('span', { class: 'meta' }, icon('repeat'), repeatLabel(t.repeat)),
     t.private && h('span', { class: 'meta' }, icon('lock'), 'Private'),
     t.notifyTarget === 'group' && h('span', { class: 'meta' }, icon('send'), groupLabel(t.notifyGroupId)),
@@ -1870,6 +2034,7 @@ function taskRow(t) {
   const href = '#/t/' + encodeURIComponent(t.id);
   const link = h('a', { class: 'task-main', href },
     h('span', { class: 'task-title' }, t.title), meta.some(Boolean) && h('span', { class: 'task-meta' }, meta),
+    t.updates && t.updates.last && !done && h('span', { class: 'task-last-update' }, `${firstName(t.updates.last.authorName)}: ${t.updates.last.body.replace(/\s+/g, ' ')}`),
     h('span', { class: 'sr-only' }, `${t.priority} priority${done ? ', completed' : ''}`));
   const row = h('div', { class: `task p-${t.priority}` + (done ? ' is-done' : '') },
     h('span', { class: 'ring', 'aria-hidden': 'true' }, icon('check', 'xs')),
@@ -1984,6 +2149,21 @@ function renderTask(id) {
 
   const more = h('button', { type: 'button', class: 'icon-btn', 'aria-label': 'Delete task', title: 'Delete task', disabled: !canDeleteTask(t),
     onclick: () => confirmDelete(id, () => { location.hash = '#/'; }) }, icon('trash-2'));
+  // tabs: Updates (posts with author and time) | Details (everything else) | Activity (the change log)
+  const remembered = lastTab.id === id ? lastTab.tab : null;
+  const startTab = remembered || (t.updates && t.updates.count > 0 ? 'updates' : 'details');
+  refs.feed = h('div', { class: 'upd-feed' });
+  refs.updCount = h('span', { class: 'tab-count' });
+  refs.panelUpdates = h('div', { class: 'tab-panel stack', id: 'panel-updates', role: 'tabpanel', 'aria-labelledby': 'tab-updates' }, !t.repeatOf && updateComposer(id), refs.feed);
+  const showTab = (k) => {
+    lastTab = { id, tab: k };
+    refs.tabBtns.forEach((b) => b.setAttribute('aria-selected', String(b.id === 'tab-' + k)));
+    for (const p of mount.querySelectorAll('.tab-panel')) p.hidden = p.id !== 'panel-' + k;
+    if (k === 'updates') { markUpdatesSeen(id); drawFeed(id); }
+  };
+  refs.tabBtns = [['updates', 'Updates'], ['details', 'Details'], ['activity', 'Activity']].map(([k, l]) =>
+    h('button', { type: 'button', role: 'tab', id: 'tab-' + k, 'aria-controls': 'panel-' + k, onclick: () => showTab(k) }, l, k === 'updates' && refs.updCount));
+  refs.tabBar = h('div', { class: 'tabs', role: 'tablist', 'aria-label': 'Task sections' }, refs.tabBtns);
   fill(mount,
     h('div', { class: 'page-head' }, backBtn, h('span', { class: 'spacer' }), refs.save, more),
     h('div', { class: 'detail-body' },
@@ -1992,6 +2172,9 @@ function renderTask(id) {
         S.tasks.has(t.repeatOf) && h('a', { href: '#/t/' + encodeURIComponent(t.repeatOf) }, 'Open the repeating task'))),
       title,
       h('div', { class: 'seg', role: 'radiogroup', 'aria-label': 'Status' }, refs.status),
+      refs.tabBar,
+      refs.panelUpdates,
+      h('div', { class: 'tab-panel detail-panel', id: 'panel-details', role: 'tabpanel', 'aria-labelledby': 'tab-details' },
       h('div', { class: 'card prop-list' },
         prop(icon('calendar'), 'Due', refs.dueVal, () => dueSheet(S.tasks.get(id).dueAt, (iso) => editTask(id, { dueAt: iso, ...(iso === null && { repeat: null }) }))),
         !t.repeatOf && prop(icon('repeat'), 'Repeat', refs.repeatVal, () => repeatSheet(id)),
@@ -2009,13 +2192,15 @@ function renderTask(id) {
           onclick: () => voiceSheet({ note: { onText: (txt) => appendToNotes(id, txt, notes) } }) }, icon('mic', 'sm'))),
         notes, refs.photos),
       h('div', {}, h('div', { class: 'block-label' }, icon('list-checks', 'sm'), 'Checklist', h('span', { class: 'spacer' }), refs.clNote),
-        h('div', { class: 'card' }, refs.checklist, refs.clAddRow)),
-      h('div', {}, h('div', { class: 'block-label' }, icon('history', 'sm'), 'Activity'), h('div', { class: 'card' }, refs.activity))),
+        h('div', { class: 'card' }, refs.checklist, refs.clAddRow))),
+      h('div', { class: 'tab-panel', id: 'panel-activity', role: 'tabpanel', 'aria-labelledby': 'tab-activity' }, h('div', { class: 'card' }, refs.activity))),
     editable && h('div', { class: 'detail-actions' }, refs.snoozeBtn, refs.doneBtn));
   taskPage = { id, refs, editable, mount };
+  showTab(startTab);
   refreshTaskPage(id, true);
   autoRows(title);
   loadActivity(id, refs);
+  loadUpdates(id);
   if (!split) window.scrollTo(0, 0);
 }
 

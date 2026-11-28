@@ -83,7 +83,7 @@ export function withAssignees(db: DB, tasks: TaskRow[]): TaskRow[] {
     const rows = db.prepare(`SELECT task_id, person_id FROM task_assignees WHERE task_id IN (${marks}) ORDER BY added_at, person_id`)
       .all(...chunk) as { task_id: string; person_id: number }[];
     for (const r of rows) (byTask.get(r.task_id) ?? byTask.set(r.task_id, []).get(r.task_id)!).push(r.person_id);
-    const irows = db.prepare(`SELECT id, task_id, width, height, created_at FROM task_images WHERE task_id IN (${marks}) AND deleted_at IS NULL ORDER BY created_at, id`)
+    const irows = db.prepare(`SELECT id, task_id, width, height, created_at FROM task_images WHERE task_id IN (${marks}) AND deleted_at IS NULL AND update_id IS NULL ORDER BY created_at, id`)
       .all(...chunk) as { id: string; task_id: string; width: number | null; height: number | null; created_at: string }[];
     for (const r of irows) (imgs.get(r.task_id) ?? imgs.set(r.task_id, []).get(r.task_id)!).push({ id: r.id, width: r.width, height: r.height, createdAt: r.created_at });
   }
@@ -454,8 +454,11 @@ const IMAGE_TYPES = {
   'image/jpeg': (b: Buffer) => b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff,
 } as const;
 
+export const MAX_UPDATE_IMAGES = 4;
 export const imageInputSchema = z.object({
   data: z.string({ error: 'Add a photo' }),
+  /** Attach to this task update (by its author) instead of the task's photo strip. */
+  updateId: z.string().regex(UUID_V4, 'updateId must be a UUID v4').optional(),
   width: z.number().int().min(1).max(10_000).optional(),
   height: z.number().int().min(1).max(10_000).optional(),
 });
@@ -482,6 +485,17 @@ export function addTaskImage(db: DB, task: TaskRow, imageId: string, input: unkn
   const bytes = Buffer.from(m[2]!, 'base64');
   if (bytes.length === 0 || bytes.length > MAX_IMAGE_BYTES) throw new StoreError('validation', 'validation failed', { image: 'The photo is too large' });
   if (!IMAGE_TYPES[type](bytes)) throw new StoreError('validation', 'validation failed', { image: 'That file is not a valid photo' });
+  if (v.updateId) {
+    // a photo on a task update: only its author adds them, up to 4; the task itself does not change
+    const u = db.prepare(`SELECT author FROM task_updates WHERE id = ? AND task_id = ? AND deleted_at IS NULL`).get(v.updateId, task.id) as { author: string } | undefined;
+    if (!u) throw new StoreError('validation', 'validation failed', { image: 'Post the update first' });
+    if (u.author !== actor.toLowerCase()) throw new StoreError('validation', 'validation failed', { image: 'Only the author can add photos to an update' });
+    const n = (db.prepare(`SELECT COUNT(*) AS n FROM task_images WHERE update_id = ? AND deleted_at IS NULL`).get(v.updateId) as { n: number }).n;
+    if (n >= MAX_UPDATE_IMAGES) throw new StoreError('validation', 'validation failed', { image: `An update can have at most ${MAX_UPDATE_IMAGES} photos` });
+    db.prepare(`INSERT INTO task_images (id, task_id, type, width, height, bytes, data, created_by, created_at, update_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(imageId, task.id, type, v.width ?? null, v.height ?? null, bytes.length, bytes, actor, nowIso, v.updateId);
+    return task;
+  }
   if (task.images.length >= MAX_TASK_IMAGES) throw new StoreError('validation', 'validation failed', { image: `A task can have at most ${MAX_TASK_IMAGES} photos` });
   return db.transaction(() => {
     db.prepare(`INSERT INTO task_images (id, task_id, type, width, height, bytes, data, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
@@ -494,8 +508,9 @@ export function addTaskImage(db: DB, task: TaskRow, imageId: string, input: unkn
 
 /** Removes a photo (idempotent). The row stays as a tombstone without its data. */
 export function removeTaskImage(db: DB, task: TaskRow, imageId: string, actor: string, nowIso: string): TaskRow {
-  const r = db.prepare(`SELECT id FROM task_images WHERE id = ? AND task_id = ? AND deleted_at IS NULL`).get(imageId, task.id);
+  const r = db.prepare(`SELECT id, update_id FROM task_images WHERE id = ? AND task_id = ? AND deleted_at IS NULL`).get(imageId, task.id) as { id: string; update_id: string | null } | undefined;
   if (!r) return task;
+  if (r.update_id) throw new StoreError('validation', 'validation failed', { image: 'Delete the update to remove its photos' });
   return db.transaction(() => {
     db.prepare(`UPDATE task_images SET deleted_at = ?, data = NULL WHERE id = ?`).run(nowIso, imageId);
     touch(db, task.id, nowIso);

@@ -181,7 +181,20 @@ export function enqueue(outbox, op) {
   }
   // task photos: the compressed photo travels in the entry (so it shows and uploads even after a reload offline)
   if (op.kind === 'image-put') {
-    return [...outbox, { seq, taskId: op.taskId, kind: 'image-put', imageId: op.imageId, data: op.data, width: op.width, height: op.height }];
+    return [...outbox, { seq, taskId: op.taskId, kind: 'image-put', imageId: op.imageId, data: op.data, width: op.width, height: op.height, ...(op.updateId && { updateId: op.updateId }) }];
+  }
+  // task updates (posts, replies, edits): an edit of a post that was never sent just changes the queued text
+  if (op.kind === 'update-put') {
+    const i2 = outbox.findIndex((e) => e.kind === 'update-put' && e.updateId === op.updateId);
+    if (i2 >= 0) return outbox.map((e, k) => (k === i2 ? { ...e, body: op.body } : e));
+    return [...outbox, { seq, taskId: op.taskId, kind: 'update-put', updateId: op.updateId, body: op.body, parentId: op.parentId || null }];
+  }
+  if (op.kind === 'update-delete') {
+    // deleting a post that was never sent: forget it (and its photos)
+    if (outbox.some((e) => e.kind === 'update-put' && e.updateId === op.updateId)) {
+      return outbox.filter((e) => !((e.kind === 'update-put' && e.updateId === op.updateId) || (e.kind === 'image-put' && e.updateId === op.updateId)));
+    }
+    return [...outbox, { seq, taskId: op.taskId, kind: 'update-delete', updateId: op.updateId }];
   }
   if (op.kind === 'image-delete') {
     // removing a photo that was never uploaded: just forget the upload
@@ -239,13 +252,20 @@ export function requestFor(entry, baseVersion) {
     return { method: 'POST', path: `/api/app/tasks/${id}/${entry.action}`, body };
   }
   if (entry.kind === 'image-put') {
-    return { method: 'PUT', path: `/api/app/tasks/${id}/images/${entry.imageId}`, body: { data: entry.data, ...(entry.width && { width: entry.width, height: entry.height }) } };
+    return { method: 'PUT', path: `/api/app/tasks/${id}/images/${entry.imageId}`, body: { data: entry.data, ...(entry.width && { width: entry.width, height: entry.height }), ...(entry.updateId && { updateId: entry.updateId }) } };
   }
+  if (entry.kind === 'update-put') {
+    return { method: 'PUT', path: `/api/app/tasks/${id}/updates/${entry.updateId}`, body: { body: entry.body, ...(entry.parentId && { parentId: entry.parentId }) } };
+  }
+  if (entry.kind === 'update-delete') return { method: 'DELETE', path: `/api/app/tasks/${id}/updates/${entry.updateId}`, body: undefined };
   if (entry.kind === 'image-delete') return { method: 'DELETE', path: `/api/app/tasks/${id}/images/${entry.imageId}`, body: undefined };
   return { method: 'DELETE', path: `/api/app/tasks/${id}`, body: undefined };
 }
 
 /** The data URL of a photo still waiting to upload (shown instead of the server copy), or null. */
+/** Update posts still waiting to be sent for a task (shown in the feed as "Sending…"). */
+export const pendingUpdates = (outbox, taskId) => outbox.filter((e) => e.taskId === taskId && e.kind === 'update-put');
+
 export const pendingPhoto = (outbox, imageId) => {
   const e = outbox.find((x) => x.kind === 'image-put' && x.imageId === imageId);
   return e ? e.data : null;
@@ -291,8 +311,10 @@ export async function pushOutbox(outbox, send) {
     }
     const { status } = res;
     if (status >= 200 && status < 300) {
-      applied.push({ taskId: entry.taskId, kind: entry.kind, task: res.body });
-      if (res.body && typeof res.body.version === 'number') versions.set(entry.taskId, res.body.version);
+      // an update post answers with the task's update list, not the task
+      const isUpdate = entry.kind === 'update-put' || entry.kind === 'update-delete';
+      applied.push({ taskId: entry.taskId, kind: entry.kind, task: isUpdate ? null : res.body, ...(isUpdate && { updates: res.body }) });
+      if (!isUpdate && res.body && typeof res.body.version === 'number') versions.set(entry.taskId, res.body.version);
       queue = queue.slice(1);
     } else if (status === 409) {
       const task = res.body && res.body.task;
@@ -313,6 +335,14 @@ export async function pushOutbox(outbox, send) {
     } else if (entry.kind === 'delete' && status === 404) {
       applied.push({ taskId: entry.taskId, kind: 'delete', task: null }); // already gone
       queue = queue.slice(1);
+    } else if (entry.kind === 'update-delete' && status === 404) {
+      applied.push({ taskId: entry.taskId, kind: entry.kind, task: null }); // already gone
+      queue = queue.slice(1);
+    } else if (entry.kind === 'update-put' || entry.kind === 'update-delete') {
+      // an update that can never be stored: drop only it (and its photos), keep the task's other changes
+      const why = (res.body && res.body.fields && Object.values(res.body.fields)[0]) || (res.body && res.body.error) || `HTTP ${status}`;
+      rejected.push({ taskId: entry.taskId, status, error: `update not saved: ${why}`, updateId: entry.updateId, photo: true });
+      queue = queue.slice(1).filter((e) => !(e.kind === 'image-put' && e.updateId === entry.updateId));
     } else if (entry.kind === 'image-put' || entry.kind === 'image-delete') {
       // a photo that can never be stored (too large, over the limit, task gone): drop only that photo, keep the task's edits
       const why = (res.body && res.body.fields && res.body.fields.image) || (res.body && res.body.error) || `HTTP ${status}`;
@@ -365,7 +395,8 @@ export function applyPushed(item, local, stillPending) {
   if (item.kind === 'delete' || (item.task && item.task.deleted)) return { remove: item.taskId };
   if (!item.task) return {};
   if (stillPending && local) return { put: { ...local, version: item.task.version } };
-  return { put: item.task };
+  // a task returned by a write carries no updates summary: keep the one we have
+  return { put: item.task.updates || !local ? item.task : { ...item.task, updates: local.updates } };
 }
 
 /**

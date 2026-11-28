@@ -207,6 +207,42 @@ CREATE TABLE IF NOT EXISTS task_images (
 );
 CREATE INDEX IF NOT EXISTS idx_task_images_task ON task_images (task_id);
 
+-- Task updates (monday.com-style posts) and replies (parent_id). id is chosen by the app (UUID v4) so a post queued
+-- offline is idempotent. author_name is kept as posted. A deleted update keeps its row (deleted_at) without the text.
+CREATE TABLE IF NOT EXISTS task_updates (
+  id          TEXT PRIMARY KEY,
+  task_id     TEXT NOT NULL,
+  parent_id   TEXT,
+  author      TEXT NOT NULL,
+  author_name TEXT NOT NULL,
+  body        TEXT NOT NULL,
+  created_at  TEXT NOT NULL,
+  edited_at   TEXT,
+  deleted_at  TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_task_updates_task ON task_updates (task_id, created_at);
+-- When each person last looked at a task's updates (the "new" badge).
+CREATE TABLE IF NOT EXISTS task_update_seen (
+  task_id   TEXT NOT NULL,
+  person_id INTEGER NOT NULL,
+  seen_at   TEXT NOT NULL,
+  PRIMARY KEY (task_id, person_id)
+);
+-- A direct WhatsApp message to each person on the task (except the author) for every update and reply, queued in the
+-- same transaction as the post and sent by the nudge job.
+CREATE TABLE IF NOT EXISTS task_update_notices (
+  id          INTEGER PRIMARY KEY,
+  update_id   TEXT NOT NULL,
+  person_id   INTEGER NOT NULL,
+  created_at  TEXT NOT NULL,
+  status      TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'sent', 'skipped', 'failed')),
+  attempts    INTEGER NOT NULL DEFAULT 0,
+  last_error  TEXT,
+  done_at     TEXT,
+  UNIQUE (update_id, person_id)
+);
+CREATE INDEX IF NOT EXISTS idx_update_notices_pending ON task_update_notices (status, id);
+
 -- WhatsApp messages "X added you to a task" / "X removed you from a task", queued in the same transaction as the
 -- change and sent by the nudge job (retried until sent). An add and a remove of the same person that were never
 -- sent cancel out.
@@ -331,6 +367,8 @@ function addMissingColumns(db: DB): void {
     // Per-task nudge destination (NULL = each person's My nudges setting).
     if (!hasColumn(db, 'tasks', 'notify_target')) db.exec(`ALTER TABLE tasks ADD COLUMN notify_target TEXT`);
     if (!hasColumn(db, 'tasks', 'notify_group_id')) db.exec(`ALTER TABLE tasks ADD COLUMN notify_group_id TEXT`);
+    // Photos attached to a task update (NULL = the task's own photo strip).
+    if (!hasColumn(db, 'task_images', 'update_id')) db.exec(`ALTER TABLE task_images ADD COLUMN update_id TEXT`);
     // Which product issued the session: a reminders-console session is never valid in Nudge and vice versa.
     if (!hasColumn(db, 'admin_sessions', 'product')) {
       db.exec(`ALTER TABLE admin_sessions ADD COLUMN product TEXT NOT NULL DEFAULT 'reminders'`);
