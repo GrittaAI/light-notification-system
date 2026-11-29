@@ -281,7 +281,9 @@ function installTabSwipe() {
     if (layout() === 'large' && !taskPage.mount.contains(ev.target)) return;
     taskPage.tabSwipe.start(ev);
   }, { passive: true });
+  document.addEventListener('touchmove', (ev) => { if (taskPage && taskPage.tabSwipe) taskPage.tabSwipe.move(ev); }, { passive: true });
   document.addEventListener('touchend', (ev) => { if (taskPage && taskPage.tabSwipe) taskPage.tabSwipe.end(ev); }, { passive: true });
+  document.addEventListener('touchcancel', (ev) => { if (taskPage && taskPage.tabSwipe) taskPage.tabSwipe.end(ev); }, { passive: true });
 }
 const updCount = (list) => (list || []).reduce((n, u) => n + 1 + (u.replies || []).length, 0);
 const postedAt = (iso) => { const ms = Date.parse(iso); const now = nowMs(); return `${fmtRelative(ms, now)} · ${fmtDateTime(ms, now)}`; };
@@ -2165,43 +2167,80 @@ function renderTask(id) {
   refs.updCount = h('span', { class: 'tab-count' });
   refs.panelUpdates = h('div', { class: 'tab-panel stack', id: 'panel-updates', role: 'tabpanel', 'aria-labelledby': 'tab-updates' }, !t.repeatOf && updateComposer(id), refs.feed);
   const TAB_ORDER = ['updates', 'details', 'activity'];
-  const showTab = (k, from) => {
-    const prev = lastTab.id === id ? lastTab.tab : null;
+  const showTab = (k) => {
     lastTab = { id, tab: k };
     refs.tabBtns.forEach((b) => b.setAttribute('aria-selected', String(b.id === 'tab-' + k)));
-    for (const p of mount.querySelectorAll('.tab-panel')) {
-      p.hidden = p.id !== 'panel-' + k;
-      p.classList.remove('slide-from-left', 'slide-from-right');
-    }
-    // a swipe slides the new tab in from the side it came from
-    if (from === 'swipe' && prev && prev !== k) {
-      const panel = mount.querySelector('#panel-' + k);
-      if (panel) { void panel.offsetWidth; panel.classList.add(TAB_ORDER.indexOf(k) > TAB_ORDER.indexOf(prev) ? 'slide-from-right' : 'slide-from-left'); }
-    }
+    for (const p of mount.querySelectorAll('.tab-panel')) p.hidden = p.id !== 'panel-' + k;
     if (k === 'updates') { markUpdatesSeen(id); drawFeed(id); }
   };
-  // swipe left/right anywhere on the page body to move between tabs
+  // swipe left/right to move between tabs: the page follows the finger, the next tab slides in beside it, and on
+  // release it settles on the new tab (a long or fast swipe) or springs back
   const tabSwipe = (() => {
-    let sx = 0, sy = 0, st = 0, ok = false;
+    let g = null; // { x, y, t, lock: null | 'x', cur, curKey, nbr, nbrKey, w, dx }
+    const EASE = 'transform .26s cubic-bezier(.2,.8,.2,1)';
+    const panel = (k) => mount.querySelector('#panel-' + k);
+    const clean = (el) => { if (el) { el.style.transition = ''; el.style.transform = ''; el.classList.remove('tab-peek'); } };
+    const place = (el, x) => { el.style.transform = `translate3d(${x}px, 0, 0)`; };
+    const setNbr = (key) => {
+      if (g.nbrKey === key) return;
+      if (g.nbr) { clean(g.nbr); g.nbr.hidden = true; }
+      g.nbrKey = key;
+      g.nbr = key ? panel(key) : null;
+      if (g.nbr) { g.nbr.hidden = false; g.nbr.classList.add('tab-peek'); }
+    };
     return {
       start: (ev) => {
+        g = null;
         const tch = ev.touches[0];
         const el = ev.target instanceof Element ? ev.target : null;
-        // not from text fields, sliders, horizontally scrolling strips, or the screen edges (the system Back gesture)
-        ok = ev.touches.length === 1 && !!tch && tch.clientX > 24 && tch.clientX < window.innerWidth - 24
-          && !(el && el.closest('input, textarea, select, .photo-strip, [contenteditable="true"], .backdrop, .sheet, .drawer, .toast'));
-        if (ok) { sx = tch.clientX; sy = tch.clientY; st = Date.now(); }
+        // not from text fields, horizontally scrolling strips, sheets, or the screen edges (the system Back gesture)
+        if (ev.touches.length !== 1 || !tch || tch.clientX < 24 || tch.clientX > window.innerWidth - 24) return;
+        if (el && el.closest('input, textarea, select, .photo-strip, [contenteditable="true"], .backdrop, .sheet, .drawer, .toast')) return;
+        g = { x: tch.clientX, y: tch.clientY, t: Date.now(), lock: null, dx: 0, nbr: null, nbrKey: undefined };
       },
-      end: (ev) => {
-        if (!ok) return;
-        ok = false;
-        const tch = ev.changedTouches[0];
+      move: (ev) => {
+        if (!g) return;
+        const tch = ev.touches[0];
         if (!tch) return;
-        const dx = tch.clientX - sx, dy = tch.clientY - sy;
-        if (Math.abs(dx) < 60 || Math.abs(dx) < Math.abs(dy) * 1.5 || Date.now() - st > 800) return; // a scroll or a slow drag
-        const cur = TAB_ORDER.indexOf(lastTab.id === id ? lastTab.tab : startTab);
-        const next = TAB_ORDER[cur + (dx < 0 ? 1 : -1)];
-        if (next) { showTab(next, 'swipe'); refs.tabBar.scrollIntoView({ block: 'nearest' }); }
+        const dx = tch.clientX - g.x, dy = tch.clientY - g.y;
+        if (!g.lock) {
+          if (Math.abs(dy) > 10 && Math.abs(dy) > Math.abs(dx)) { g = null; return; } // a vertical scroll
+          if (Math.abs(dx) < 10) return;
+          g.lock = 'x';
+          g.curKey = lastTab.id === id ? lastTab.tab : startTab;
+          g.cur = panel(g.curKey);
+          g.w = (g.cur && g.cur.parentElement.clientWidth) || window.innerWidth;
+          if (!g.cur) { g = null; return; }
+        }
+        const i = TAB_ORDER.indexOf(g.curKey);
+        setNbr(TAB_ORDER[i + (dx < 0 ? 1 : -1)] || null);
+        // past the first or last tab: a little give, then it springs back
+        g.dx = g.nbr ? dx : dx / 3;
+        place(g.cur, g.dx);
+        if (g.nbr) place(g.nbr, g.dx + (dx < 0 ? g.w : -g.w));
+      },
+      end: () => {
+        if (!g || g.lock !== 'x') { g = null; return; }
+        const s0 = g;
+        g = null;
+        const speed = Math.abs(s0.dx) / Math.max(1, Date.now() - s0.t);
+        const go = !!s0.nbr && (Math.abs(s0.dx) > s0.w * 0.25 || (speed > 0.45 && Math.abs(s0.dx) > 30));
+        const dir = s0.dx < 0 ? -1 : 1;
+        for (const el of [s0.cur, s0.nbr]) if (el) el.style.transition = EASE;
+        requestAnimationFrame(() => {
+          if (go) { place(s0.cur, dir * s0.w); place(s0.nbr, 0); }
+          else { place(s0.cur, 0); if (s0.nbr) place(s0.nbr, -dir * s0.w); }
+        });
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clean(s0.cur); clean(s0.nbr);
+          if (go) { showTab(s0.nbrKey); refs.tabBar.scrollIntoView({ block: 'nearest' }); }
+          else if (s0.nbr) s0.nbr.hidden = true;
+        };
+        (go ? s0.nbr : s0.cur).addEventListener('transitionend', finish, { once: true });
+        setTimeout(finish, 320); // in case the transition never fires
       },
     };
   })();
@@ -2217,7 +2256,7 @@ function renderTask(id) {
       title,
       h('div', { class: 'seg', role: 'radiogroup', 'aria-label': 'Status' }, refs.status),
       refs.tabBar,
-      refs.panelUpdates,
+      h('div', { class: 'tab-viewport' }, refs.panelUpdates,
       h('div', { class: 'tab-panel detail-panel', id: 'panel-details', role: 'tabpanel', 'aria-labelledby': 'tab-details' },
       h('div', { class: 'card prop-list' },
         prop(icon('calendar'), 'Due', refs.dueVal, () => dueSheet(S.tasks.get(id).dueAt, (iso) => editTask(id, { dueAt: iso, ...(iso === null && { repeat: null }) }))),
@@ -2237,7 +2276,7 @@ function renderTask(id) {
         notes, refs.photos),
       h('div', {}, h('div', { class: 'block-label' }, icon('list-checks', 'sm'), 'Checklist', h('span', { class: 'spacer' }), refs.clNote),
         h('div', { class: 'card' }, refs.checklist, refs.clAddRow))),
-      h('div', { class: 'tab-panel', id: 'panel-activity', role: 'tabpanel', 'aria-labelledby': 'tab-activity' }, h('div', { class: 'card' }, refs.activity))),
+      h('div', { class: 'tab-panel', id: 'panel-activity', role: 'tabpanel', 'aria-labelledby': 'tab-activity' }, h('div', { class: 'card' }, refs.activity)))),
     // no big Snooze / Mark as done buttons (too easy to tap by accident): swipe the task in the list, or use the status bar or the ⋮ menu
   );
   taskPage = { id, refs, editable, mount, tabSwipe };
