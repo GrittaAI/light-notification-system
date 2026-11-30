@@ -426,11 +426,11 @@ function actorName(db: DB, email: string): string {
 }
 
 /** The message for one notice. Private tasks never show their title (same rule as nudges). */
-export function noticeMessage(kind: 'added' | 'removed', actor: string, task: TaskRow, now: Date, who: string): string {
+export function noticeMessage(kind: 'added' | 'removed', actor: string, task: TaskRow, now: Date, who: string, assigned = false): string {
   const tag = who ? ` ${who}` : '';
   if (kind === 'removed') return [`*${oneLine(actor)} removed you from a task*${tag}`, '', `*${shownTitle(task)}*`].join('\n');
   const due = task.dueAt ? dueLine(task.dueAt, now) : 'No due date';
-  return [`*${oneLine(actor)} added you to a task*${tag}`, '', `*${shownTitle(task)}*`, `_${due}_`].join('\n');
+  return [`*${oneLine(actor)} ${assigned ? 'assigned you a task' : 'added you to a task'}*${tag}`, '', `*${shownTitle(task)}*`, `_${due}_`].join('\n');
 }
 
 /**
@@ -440,7 +440,7 @@ export function noticeMessage(kind: 'added' | 'removed', actor: string, task: Ta
  */
 export async function sendShareNotices(db: DB, deps: NudgeDeps, now: Date, settings: DigestSettings): Promise<number> {
   const rows = db.prepare(`SELECT * FROM task_share_notices WHERE status = 'pending' ORDER BY id LIMIT 50`).all() as
-    { id: number; task_id: string; person_id: number; kind: 'added' | 'removed'; actor: string; created_at: string; attempts: number }[];
+    { id: number; task_id: string; person_id: number; kind: 'added' | 'removed'; actor: string; created_at: string; attempts: number; assigned: number }[];
   const finish = db.prepare(`UPDATE task_share_notices SET status = ?, done_at = ?, last_error = ? WHERE id = ?`);
   const retry = db.prepare(`UPDATE task_share_notices SET attempts = attempts + 1, last_error = ? WHERE id = ?`);
   const nowIso = now.toISOString();
@@ -453,11 +453,12 @@ export async function sendShareNotices(db: DB, deps: NudgeDeps, now: Date, setti
     if (!task || task.deletedAt !== null) { finish.run('skipped', nowIso, 'task deleted', n.id); continue; }
     if (!person || !person.active) { finish.run('skipped', nowIso, 'person inactive', n.id); continue; }
     // still on the task for "added" (and still off it for "removed"); a later change may have reversed it
-    const onIt = task.assignees.includes(person.id);
+    // "assigned you" is for the owner; "added"/"removed" for people on it (a later change may have reversed it)
+    const onIt = n.assigned ? task.ownerPersonId === person.id : task.assignees.includes(person.id);
     if ((n.kind === 'added') !== onIt) { finish.run('skipped', nowIso, 'changed again', n.id); continue; }
     const t = targetFor(person, settings);
     if ('skip' in t) { finish.run('skipped', nowIso, t.skip, n.id); log.warn('share notice skipped: no target', { personId: person.id, reason: t.skip }); continue; }
-    const text = noticeMessage(n.kind, actorName(db, n.actor), task, now, t.who);
+    const text = noticeMessage(n.kind, actorName(db, n.actor), task, now, t.who, n.assigned === 1);
     try {
       if (t.target.type === 'dm') await deps.whatsapp.sendDirectMessage(t.target.chatId, text);
       else await deps.whatsapp.sendGroupMessage(t.target.chatId, text, t.target.mentions);

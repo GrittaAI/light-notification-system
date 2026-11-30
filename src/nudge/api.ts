@@ -23,7 +23,7 @@ import { deleteUpdate, editUpdate, listUpdates, postUpdate, seen, updateSummarie
 const log = logger.child({ module: 'nudge-api' });
 const TEST_NUDGE_COOLDOWN_MS = 30_000;
 import {
-  addTaskImage, applyAction, assignedTaskIds, completeOccurrence, getTask, getTaskImage, removeTaskImage, undoOccurrence, listActivity, listAssigned, listTasks, parseTaskInput, publicTask, saveTask, snoozeSchema,
+  addTaskImage, applyAction, assignedTaskIds, completeOccurrence, getTask, getTaskImage, handOver, markAssigned, removeTaskImage, undoOccurrence, listActivity, listAssigned, listTasks, parseTaskInput, publicTask, saveTask, snoozeSchema,
   type TaskRow, UUID_V4,
 } from '../tasks/store.js';
 
@@ -175,9 +175,16 @@ export function createNudgeApi(deps: NudgeApiDeps) {
     if (input.ownerPersonId !== undefined && !getPerson(db, newOwner)) {
       throw new StoreError('validation', 'validation failed', { ownerPersonId: 'unknown person' });
     }
-    // moving a task to another list needs edit on that list; someone on a shared task may edit it where it is
+    // moving a task to another list needs edit on that list; someone on a shared task may edit it where it is.
+    // The one exception: ASSIGNING a new task to a teammate (it goes into their list, they own it) as long as the
+    // creator stays on it; they are told on WhatsApp and the task shows "assigned by".
     const moving = !existing || newOwner !== existing.ownerPersonId;
-    if (moving && !canEdit(db, user, newOwner)) throw new HttpError(403, 'you cannot edit that list');
+    const assigning = !existing && moving && user.personId !== null && newOwner !== user.personId && !canEdit(db, user, newOwner);
+    if (assigning) {
+      const target = getPerson(db, newOwner);
+      if (!target || !target.active) throw new StoreError('validation', 'validation failed', { ownerPersonId: 'Assign to an active team member' });
+      input.assignees = [...new Set([...(input.assignees ?? []), user.personId!])]; // the assigner stays in the loop
+    } else if (moving && !canEdit(db, user, newOwner)) throw new HttpError(403, 'you cannot edit that list');
     checkAssignees(input, existing);
     // "done" on a repeating task through PUT works like the done action: a done copy, and the task moves on
     const repeating = input.repeat !== undefined ? input.repeat : existing?.repeat ?? null;
@@ -188,7 +195,14 @@ export function createNudgeApi(deps: NudgeApiDeps) {
       && user.role !== 'superadmin' && user.personId !== (existing?.ownerPersonId ?? newOwner)) {
       throw new HttpError(403, 'only the task owner can make a task private or public');
     }
-    const r = saveTask(db, id, { ...input, ownerPersonId: newOwner }, user, clock().toISOString());
+    const nowIso = clock().toISOString();
+    // assigned to someone else (or created by the superadmin in someone's list): record it and tell the owner, with the save
+    const giving = !existing && newOwner !== user.personId;
+    const r = db.transaction(() => {
+      const res = saveTask(db, id, { ...input, ownerPersonId: newOwner }, user, nowIso);
+      if (res.ok && giving) { markAssigned(db, id, newOwner, user.email, nowIso); return { ok: true as const, task: getTask(db, id)! }; }
+      return res;
+    })();
     if (!r.ok) return ok({ error: 'conflict', task: publicTask(r.conflict) }, 409);
     if (completeAfter) return ok(publicTask(completeOccurrence(db, r.task, user.email, clock().toISOString(), {})));
     return ok(publicTask(r.task), existing ? 200 : 201);
@@ -288,6 +302,13 @@ export function createNudgeApi(deps: NudgeApiDeps) {
         return ok(publicTask(completeOccurrence(db, task, user.email, clock().toISOString(), { ...(o.copyId && { copyId: o.copyId }), ...(o.occurrence && { occurrence: o.occurrence }) })));
       }
       return ok(publicTask(applyAction(db, task, 'done', user.email, clock().toISOString())));
+    }
+    if (segments.length === 4 && method === 'POST' && action === 'handover') {
+      // only the owner (or the superadmin) hands a task over, to someone already on it
+      const task = taskFor(user, id, true);
+      if (!canEdit(db, user, task.ownerPersonId)) throw new HttpError(403, 'only the task owner can hand it over');
+      const { personId } = parseOrThrow(z.object({ personId: z.number({ error: 'Choose who takes it over' }).int().positive() }), body ?? {});
+      return ok(publicTask(handOver(db, task, personId, user.email, clock().toISOString())));
     }
     if (segments.length === 4 && method === 'POST' && action === 'undo-done') {
       const task = taskFor(user, id, true);

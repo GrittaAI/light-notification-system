@@ -235,9 +235,15 @@ function afterLocalWrite(taskId, { list = 'now' } = {}) {
   updateTaskPageState(taskId);
   scheduleSync();
 }
-function createTask({ title, dueAt, priority, notes, assignees, isPrivate, repeat, notifyTarget, notifyGroupId }) {
+function createTask({ title, dueAt, priority, notes, assignees, isPrivate, repeat, notifyTarget, notifyGroupId, assignTo }) {
   if (!S.active) return undefined;
-  const t = newTask({ id: crypto.randomUUID(), ownerPersonId: S.ownerId, title, dueAt, priority, notes, assignees, isPrivate: isPrivate && canSetPrivate(S.ownerId), repeat: repeat || null, notifyTarget: notifyTarget || null, notifyGroupId: notifyGroupId || null, createdBy: S.me.email }, nowIso());
+  // assigned to a teammate: it goes into their list (they own it) and the creator stays on it, in the loop
+  const owner = assignTo || S.ownerId;
+  if (assignTo && myOwnerId() !== null) assignees = [...new Set([...(assignees || []), myOwnerId()])].filter((p) => p !== assignTo);
+  const assigned = !!assignTo && assignTo !== S.ownerId;
+  if (assigned) isPrivate = false;
+  const t0 = newTask({ id: crypto.randomUUID(), ownerPersonId: owner, title, dueAt, priority, notes, assignees, isPrivate: isPrivate && canSetPrivate(owner), repeat: repeat || null, notifyTarget: notifyTarget || null, notifyGroupId: notifyGroupId || null, createdBy: S.me.email }, nowIso());
+  const t = assigned ? { ...t0, assignedBy: S.me.email, assignedByName: S.me.name || S.me.email, assignedAt: nowIso() } : t0;
   mutate(t, { kind: 'put', body: putBody(t), baseVersion: null, isCreate: true });
   return t;
 }
@@ -1104,6 +1110,26 @@ function confirmDelete(taskId, after) {
       h('button', { type: 'button', class: 'btn danger', onclick: () => { close(); deleteTask(taskId); toast('Task deleted'); if (after) after(); } }, 'Delete')));
 }
 
+/** Hand over: the owner gives the task to someone already on it (they own it; the previous owner stays on it). */
+function handOverSheet(taskId) {
+  const t = S.tasks.get(taskId);
+  if (!t || !canEditOwner(t.ownerPersonId)) return;
+  const content = h('div', {});
+  const close = openSheet(content, { label: 'Hand over' });
+  const people = (t.assignees || []).map(personLite);
+  content.append(...sheetHead('Hand over to…', 'They become the owner (their list, their nudges). You stay on the task.'),
+    people.length ? h('div', { class: 'list', id: 'handover-list' }, people.map((p) => listItem({ lead: avatar(p, 'sm'), head: p.name, onclick: () => {
+      close();
+      const cur = S.tasks.get(taskId);
+      if (!cur || !S.active) return;
+      const moved = { ...cur, ownerPersonId: p.id, assignees: [...cur.assignees.filter((x) => x !== p.id), cur.ownerPersonId],
+        assignedBy: S.me.email, assignedByName: S.me.name || S.me.email, assignedAt: nowIso(), updatedAt: nowIso() };
+      mutate(moved, { kind: 'action', action: 'handover', personId: p.id });
+      toast(`${firstName(p.name)} now owns this task`);
+    } })))
+      : h('div', { class: 'sheet-body' }, h('p', { class: 'muted' }, 'Share the task with someone first (People), then hand it over to them.')));
+}
+
 function taskActions(taskId) {
   const t = S.tasks.get(taskId);
   if (!t) return;
@@ -1118,6 +1144,7 @@ function taskActions(taskId) {
         : listItem({ lead: icon('circle-check-big'), head: 'Mark as done', onclick: () => { close(); markDone(taskId); } }),
       !done && listItem({ lead: icon('alarm-clock'), head: 'Snooze', trail: icon('chevron-right', 'sm'), onclick: () => snoozeSheet(taskId) }),
       listItem({ lead: icon('square-pen'), head: 'Open details', onclick: () => { close(); location.hash = '#/t/' + encodeURIComponent(taskId); } }),
+      canEditOwner(t.ownerPersonId) && (t.assignees || []).length > 0 && listItem({ lead: icon('user'), head: 'Hand over…', sub: 'Make someone on the task its owner', trail: icon('chevron-right', 'sm'), onclick: () => handOverSheet(taskId) }),
       canDeleteTask(t) && h('div', { class: 'sheet-divider' }),
       canDeleteTask(t) && listItem({ lead: icon('trash-2'), head: 'Delete', cls: 'danger', onclick: () => confirmDelete(taskId) })));
 }
@@ -1130,7 +1157,7 @@ function newTaskSheet(opts) {
   if (S.ownerId === null || !canEditOwner(S.ownerId)) return;
   if (!opts || opts instanceof Event) opts = {};
   const voice = opts.voice || null;
-  const st = { due: opts.dueIso ? { key: 'pick', iso: opts.dueIso } : null, priority: opts.priority || 'medium', assignees: [], picking: false, repeat: null, photos: [], notify: { target: null, groupId: null }, notifyOpen: false };
+  const st = { due: opts.dueIso ? { key: 'pick', iso: opts.dueIso } : null, priority: opts.priority || 'medium', assignees: [], picking: false, repeat: null, photos: [], notify: { target: null, groupId: null }, notifyOpen: false, assignTo: null, assignOpen: false };
   // photos chosen before the task exists: compressed now, attached right after Add
   const ntPhotos = h('div', {});
   const drawPhotos = () => fill(ntPhotos, photoStrip({ images: st.photos, srcOf: (p) => p.data, editable: true, inputId: 'nt-photo-file',
@@ -1188,7 +1215,7 @@ function newTaskSheet(opts) {
   // share with team members: chips for who is chosen, and an inline list (a second sheet would replace this one)
   const shareBox = h('div', { class: 'stack' });
   const drawShare = () => {
-    const team = (S.meta.team || []).filter((p) => p.id !== S.ownerId);
+    const team = (S.meta.team || []).filter((p) => p.id !== S.ownerId && p.id !== st.assignTo);
     fill(shareBox,
       h('div', { class: 'chip-row' },
         st.assignees.map((id) => h('button', { type: 'button', class: 'chip person-chip', 'aria-label': `Remove ${personLite(id).name}`,
@@ -1217,7 +1244,8 @@ function newTaskSheet(opts) {
     const text = title.value.trim();
     if (!text) return;
     const created = createTask({ title: text, dueAt: st.due ? st.due.iso : null, priority: st.priority, notes: notesIn.value.trim(), assignees: st.assignees, isPrivate: privIn.checked, repeat: st.due ? st.repeat : null,
-      notifyTarget: st.notify.target === 'group' && !st.notify.groupId ? null : st.notify.target, notifyGroupId: st.notify.groupId });
+      notifyTarget: st.notify.target === 'group' && !st.notify.groupId ? null : st.notify.target, notifyGroupId: st.notify.groupId,
+      ...(st.assignTo && { assignTo: st.assignTo }) });
     for (const p of created ? st.photos : []) {
       const cur = S.tasks.get(created.id);
       mutate({ ...cur, images: [...(cur.images || []), { id: p.id, width: p.width, height: p.height, createdAt: nowIso() }] },
@@ -1229,6 +1257,31 @@ function newTaskSheet(opts) {
   addBtn.addEventListener('click', submit);
   title.addEventListener('input', () => { autoRows(title, 4); draw(); });
   title.addEventListener('keydown', (ev) => { if (ev.key === 'Enter' && !ev.shiftKey) { ev.preventDefault(); submit(); } });
+  // private (hidden while the task is being assigned to someone else: only its owner makes a task private)
+  const privRow = h('label', { class: 'setting', for: 'nt-private' }, h('span', { class: 'icon-chip' }, icon('lock', 'sm')),
+        h('span', { class: 'li-body' }, h('span', { class: 'li-head' }, 'Private'), privSub), privIn);
+  // assign to: me (default) or a teammate (it goes into their list, they own it; I stay on it)
+  const canAssign = S.ownerId === myOwnerId() && (S.meta.team || []).some((p) => p.id !== myOwnerId());
+  const assignBox = h('div', { class: 'stack' });
+  const drawAssign = () => {
+    const who = st.assignTo ? personLite(st.assignTo) : null;
+    const team = (S.meta.team || []).filter((p) => p.id !== myOwnerId());
+    privRow.hidden = !!st.assignTo;
+    fill(assignBox,
+      h('div', { class: 'chip-row', role: 'radiogroup', 'aria-label': 'Assign to' },
+        h('button', { type: 'button', class: 'chip', role: 'radio', 'aria-checked': String(!who), 'aria-pressed': String(!who), onclick: () => { st.assignTo = null; st.assignOpen = false; drawAssign(); drawShare(); } }, meAvatar('xs'), 'Me'),
+        who && h('button', { type: 'button', class: 'chip person-chip', role: 'radio', 'aria-checked': 'true', 'aria-pressed': 'true', onclick: () => { st.assignOpen = !st.assignOpen; drawAssign(); } }, avatar(who, 'xs'), who.name),
+        h('button', { type: 'button', class: 'chip', id: 'nt-assign', 'aria-expanded': String(st.assignOpen), onclick: () => { st.assignOpen = !st.assignOpen; drawAssign(); } },
+          icon(st.assignOpen ? 'chevron-up' : 'user', 'xs'), st.assignOpen ? 'Done' : who ? 'Change' : 'Someone else')),
+      st.assignOpen && h('div', { class: 'list people-pick inline' }, team.map((p) => listItem({
+        lead: avatar(p, 'sm'), head: p.name,
+        trail: st.assignTo === p.id ? icon('circle-check-big', 'sm') : h('span', { class: 'pick-empty' }),
+        attrs: { role: 'radio', 'aria-checked': String(st.assignTo === p.id) },
+        onclick: () => { st.assignTo = p.id; st.assignees = st.assignees.filter((x) => x !== p.id); st.assignOpen = false; drawAssign(); drawShare(); },
+      }))),
+      who && h('p', { class: 'small muted' }, `${firstName(who.name)} will own it (their list and nudges) and get a WhatsApp. You stay on it to follow along.`));
+  };
+  drawAssign();
   const micBtn = voiceSupported && h('button', { type: 'button', class: 'icon-btn tonal', id: 'nt-mic', 'aria-label': 'Say the task instead', title: 'Say it', onclick: () => voiceSheet() }, icon('mic'));
   const pastWarn = voice && voice.past && st.due;
   content.append(...sheetHead(voice ? 'Check your task' : 'New task', ownerOf(S.ownerId) && S.ownerId !== myOwnerId() ? `In ${ownerOf(S.ownerId).name}’s list` : voice ? 'Fix anything, then tap Add task' : null, micBtn),
@@ -1243,9 +1296,9 @@ function newTaskSheet(opts) {
       h('div', { class: 'stack' }, h('span', { class: 'field-label' }, 'Priority'), prioRow),
       h('div', { class: 'stack' }, h('span', { class: 'field-label' }, 'Repeat'), repeatPick.el),
       h('div', { class: 'stack' }, h('span', { class: 'field-label' }, 'Nudges go to'), ntNotify),
+      canAssign && h('div', { class: 'stack' }, h('span', { class: 'field-label' }, 'Assign to'), assignBox),
       (S.meta.team || []).some((p) => p.id !== S.ownerId) && h('div', { class: 'stack' }, h('span', { class: 'field-label' }, 'Share with'), shareBox),
-      canSetPrivate(S.ownerId) && h('label', { class: 'setting', for: 'nt-private' }, h('span', { class: 'icon-chip' }, icon('lock', 'sm')),
-        h('span', { class: 'li-body' }, h('span', { class: 'li-head' }, 'Private'), privSub), privIn)),
+      canSetPrivate(S.ownerId) && privRow),
     h('div', { class: 'sheet-actions' }, h('button', { type: 'button', class: 'btn text', onclick: close }, 'Cancel'), addBtn));
   draw();
   autoRows(title, 4);
@@ -2089,6 +2142,15 @@ function attachSwipe(wrap, row, link, t) {
   link.addEventListener('click', (e) => { if (swallow) { e.preventDefault(); swallow = false; } });
 }
 
+/** Whose task it is, from this person's point of view: "Assigned by Ann", "Bob's task · you assigned it", "Shared with Bob". */
+function ownerLine(t, ownerIsMe) {
+  const me = S.me && S.me.email;
+  const by = t.assignedBy && t.assignedBy !== me ? firstName(t.assignedByName || t.assignedBy) : null;
+  if (ownerIsMe) return by ? `Assigned by ${by}` : `Shared with ${firstName(personLite(t.assignees[0]).name)}${t.assignees.length > 1 ? ` +${t.assignees.length - 1}` : ''}`;
+  const owner = `${firstName(personLite(t.ownerPersonId).name)}’s task`;
+  return t.assignedBy && t.assignedBy === me ? `${owner} · you assigned it` : by ? `${owner} · from ${by}` : owner;
+}
+
 function taskRow(t) {
   const now = nowMs();
   const editable = canEditTask(t);
@@ -2118,9 +2180,7 @@ function taskRow(t) {
     t.notifyTarget === 'group' && h('span', { class: 'meta' }, icon('send'), groupLabel(t.notifyGroupId)),
     t.notifyTarget === 'dm' && h('span', { class: 'meta' }, icon('message-circle'), 'Personal'),
     // a shared task says whose it is: "Ann's task" when someone else owns it, "Shared with Bob +1" when you do
-    isShared && h('span', { class: 'meta owner-meta' }, icon(ownerIsMe ? 'users' : 'user'),
-      ownerIsMe ? `Shared with ${firstName(personLite(t.assignees[0]).name)}${t.assignees.length > 1 ? ` +${t.assignees.length - 1}` : ''}`
-        : `${firstName(personLite(t.ownerPersonId).name)}’s task`),
+    isShared && h('span', { class: 'meta owner-meta' }, icon(ownerIsMe ? 'users' : 'user'), ownerLine(t, ownerIsMe)),
     (t.priority === 'high' || t.priority === 'urgent') && h('span', { class: 'meta' }, icon('flag', `p-${t.priority}-c`), cap(t.priority)),
     t.version === 0 && h('span', { class: 'meta' }, icon('cloud-off'), 'Not synced'),
   ];
@@ -2346,6 +2406,8 @@ function renderTask(id) {
         h('label', { class: 'list-item two private-row', for: 'task-private' }, h('span', { class: 'li-lead' }, icon('lock')),
           h('span', { class: 'li-body' }, h('span', { class: 'li-head' }, 'Private'), h('span', { class: 'li-sub' }, refs.privSub)), h('span', { class: 'li-trail' }, refs.privIn)),
         listItem({ lead: owner ? avatar(owner, 'sm') : h('span', { class: 'avatar sm' }, '?'), head: 'List', sub: h('span', { class: 'li-val' }, owner ? (owner.id === myOwnerId() ? 'My tasks' : owner.name) : 'Unknown') }),
+        t.assignedBy && listItem({ lead: icon('send'), head: 'Assigned by', sub: h('span', { class: 'li-val' },
+          `${t.assignedBy === (S.me && S.me.email) ? 'You' : t.assignedByName || t.assignedBy.split('@')[0]}${t.assignedAt ? ` · ${fmtDateTime(Date.parse(t.assignedAt), nowMs())}` : ''}`) }),
         listItem({ lead: icon('user'), head: 'Created by', sub: h('span', { class: 'li-val' },
           `${t.createdBy === (S.me && S.me.email) ? 'You' : t.createdByName || (t.createdBy || '').split('@')[0] || 'Someone'} · ${fmtDateTime(Date.parse(t.createdAt), nowMs())}`) })),
       h('div', {}, h('div', { class: 'block-label' }, icon('pencil', 'sm'), 'Notes', h('span', { class: 'spacer' }),
@@ -2516,11 +2578,12 @@ const ACTIVITY = {
   create: ['plus', 'Created'], done: ['circle-check-big', 'Marked done'], reopen: ['rotate-ccw', 'Reopened'], snooze: ['alarm-clock', 'Snoozed'],
   unsnooze: ['bell', 'Snooze cleared'], delete: ['trash-2', 'Deleted'], undelete: ['rotate-ccw', 'Restored'], update: ['pencil', 'Edited'],
   repeat_done: ['circle-check-big', 'Done'], repeat_skip: ['repeat', 'Missed'], repeat_undo: ['rotate-ccw', 'Done undone'],
-  image_add: ['image', 'Added a photo'], image_remove: ['image', 'Removed a photo'],
+  image_add: ['image', 'Added a photo'], image_remove: ['image', 'Removed a photo'], handover: ['user', 'Handed over'],
 };
 function activityText(a) {
   const d = a.details || {};
   const when = (iso) => fmtDateTime(Date.parse(iso), nowMs());
+  if (a.action === 'handover' && d.to) return `Handed over to ${firstName(personLite(d.to).name)}`;
   if (a.action === 'repeat_done') return d.next ? `Done for ${when(d.occurrence)} · next ${when(d.next)}` : `Done for ${when(d.occurrence)}`;
   if (a.action === 'repeat_skip') return `Missed ${when(d.missed)} · moved to ${when(d.next)}`;
   if (a.action === 'repeat_undo') return `Done undone · back to ${when(d.occurrence)}`;

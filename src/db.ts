@@ -371,6 +371,10 @@ function addMissingColumns(db: DB): void {
     if (!hasColumn(db, 'task_images', 'update_id')) db.exec(`ALTER TABLE task_images ADD COLUMN update_id TEXT`);
     // @mentions in updates/replies: the people tagged (JSON ids), and whether a notice is for a mention.
     if (!hasColumn(db, 'task_updates', 'mentions')) db.exec(`ALTER TABLE task_updates ADD COLUMN mentions TEXT`);
+    // Assigning a task to someone else (they own it, the assigner stays on it), and the "assigned you" notice.
+    if (!hasColumn(db, 'tasks', 'assigned_by')) db.exec(`ALTER TABLE tasks ADD COLUMN assigned_by TEXT`);
+    if (!hasColumn(db, 'tasks', 'assigned_at')) db.exec(`ALTER TABLE tasks ADD COLUMN assigned_at TEXT`);
+    if (!hasColumn(db, 'task_share_notices', 'assigned')) db.exec(`ALTER TABLE task_share_notices ADD COLUMN assigned INTEGER NOT NULL DEFAULT 0`);
     if (!hasColumn(db, 'task_update_notices', 'mentioned')) db.exec(`ALTER TABLE task_update_notices ADD COLUMN mentioned INTEGER NOT NULL DEFAULT 0`);
     // Which product issued the session: a reminders-console session is never valid in Nudge and vice versa.
     if (!hasColumn(db, 'admin_sessions', 'product')) {

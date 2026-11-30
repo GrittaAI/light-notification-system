@@ -166,7 +166,7 @@ export function enqueue(outbox, op) {
   }
   if (op.kind === 'action') {
     const entry = { seq, taskId: op.taskId, kind: 'action', action: op.action, ...(op.minutes !== undefined && { minutes: op.minutes }),
-      ...(op.copyId && { copyId: op.copyId }), ...(op.occurrence && { occurrence: op.occurrence }) };
+      ...(op.copyId && { copyId: op.copyId }), ...(op.occurrence && { occurrence: op.occurrence }), ...(op.personId && { personId: op.personId }) };
     // undoing a repeating "done" that was never sent: just forget the done
     if (op.action === 'undo-done' && last && last.kind === 'action' && last.action === 'done' && last.copyId === op.copyId) {
       return outbox.filter((_e, k) => k !== i);
@@ -176,7 +176,7 @@ export function enqueue(outbox, op) {
       return outbox.map((e, k) => (k === i ? { ...entry, seq: e.seq } : e));
     }
     // (a repeating task's dones each complete a different occurrence: never merged)
-    if (last && last.kind === 'action' && last.action === op.action && op.action !== 'snooze' && !op.copyId) return outbox;
+    if (last && last.kind === 'action' && last.action === op.action && op.action !== 'snooze' && op.action !== 'handover' && !op.copyId) return outbox;
     return [...outbox, entry];
   }
   // task photos: the compressed photo travels in the entry (so it shows and uploads even after a reload offline)
@@ -248,7 +248,8 @@ export function requestFor(entry, baseVersion) {
   if (entry.kind === 'action') {
     const body = entry.action === 'snooze' ? { minutes: entry.minutes }
       : entry.action === 'done' && entry.copyId ? { copyId: entry.copyId, occurrence: entry.occurrence }
-        : entry.action === 'undo-done' ? { copyId: entry.copyId } : {};
+        : entry.action === 'undo-done' ? { copyId: entry.copyId }
+          : entry.action === 'handover' ? { personId: entry.personId } : {};
     return { method: 'POST', path: `/api/app/tasks/${id}/${entry.action}`, body };
   }
   if (entry.kind === 'image-put') {

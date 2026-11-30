@@ -276,9 +276,11 @@ export function createNudgeMcpServer(api: Api, user: SessionUser, opts: { appNam
       repeat: REPEAT.optional(),
       notify: NOTIFY.optional(),
       group_id: z.string().optional().describe('With notify = group: the group id from list_whatsapp_groups'),
+      assign_to: z.union([z.string(), z.number()]).optional().describe('Give the task to this team member (name or id): it goes into their list, they own it and get a WhatsApp; you stay on it to follow along'),
     }),
   }, run(async (a) => {
-    const owner = a.list !== undefined ? (await resolvePerson(a.list, 'lists')).id : user.personId;
+    const owner = a.assign_to !== undefined ? (await resolvePerson(a.assign_to, 'team')).id
+      : a.list !== undefined ? (await resolvePerson(a.list, 'lists')).id : user.personId;
     if (owner === null) throw new ToolFail('You have no task list of your own; pass `list` to add it to someone\'s list.');
     const body = {
       ownerPersonId: owner, title: a.title, notes: a.notes ?? '', priority: a.priority ?? 'medium',
@@ -359,6 +361,15 @@ export function createNudgeMcpServer(api: Api, user: SessionUser, opts: { appNam
     if (minutes === undefined) throw new ToolFail('Pass minutes or until.');
     if (minutes < 15 || minutes > 10_080) throw new ToolFail('A snooze must be between 15 minutes and 7 days.');
     return { task: await view(await call<Task>('POST', `/api/app/tasks/${encodeURIComponent(a.task_id)}/snooze`, { minutes }), true) };
+  }));
+
+  server.registerTool('hand_over_task', {
+    title: 'Hand over a task',
+    description: 'Makes someone already on the task its owner (their list, their nudges); the current owner stays on it. Only the owner can do this.',
+    inputSchema: z.object({ task_id: z.string(), to: z.union([z.string(), z.number()]).describe('Who takes it over (name or id)') }),
+  }, run(async (a) => {
+    const p = await resolvePerson(a.to, 'team');
+    return { task: await view(await call<Task>('POST', `/api/app/tasks/${encodeURIComponent(a.task_id)}/handover`, { personId: p.id }), true) };
   }));
 
   server.registerTool('delete_task', {

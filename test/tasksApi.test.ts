@@ -49,16 +49,17 @@ describe('tasks API: create and update', () => {
     expect((await put(annC, id, { title: 'v3', baseVersion: 2 })).json.version).toBe(3);
   });
 
-  it('nobody but the superadmin creates in or moves into someone else\'s list (even with an edit grant)', async () => {
+  it('nobody but the superadmin moves tasks into someone else\'s list; creating one there is assigning (creator stays on it)', async () => {
     const { t, ann, bob, annC, bobC, put } = await twoUsers();
     const id = uuid();
     await put(annC, id, { title: 'mine' });
     expect((await put(annC, id, { title: 'mine', baseVersion: 1, ownerPersonId: bob.id })).status).toBe(403);
-    expect((await put(annC, uuid(), { title: 'for bob', ownerPersonId: bob.id })).status).toBe(403);
+    const assigned = await put(annC, uuid(), { title: 'for bob', ownerPersonId: bob.id });
+    expect(assigned.status).toBe(201);
+    expect(assigned.json).toMatchObject({ ownerPersonId: bob.id, assignees: [ann.id], assignedBy: 'ann@example.com', assignedByName: 'ann' });
     expect((await put(annC, uuid(), { title: 'x', ownerPersonId: 9999 })).status).toBe(400);
     t.db.prepare(`INSERT INTO access_grants (grantee_person_id, owner_person_id, level, created_by, created_at) VALUES (?, ?, 'edit', 'x', 't')`).run(ann.id, bob.id);
     expect((await put(annC, id, { title: 'mine', baseVersion: 1, ownerPersonId: bob.id })).status).toBe(403);
-    expect((await put(annC, uuid(), { title: 'x', ownerPersonId: bob.id })).status).toBe(403);
     // the superadmin can move it (support)
     const sup = await t.loginSuper();
     const moved = await put(sup, id, { title: 'mine', baseVersion: 1, ownerPersonId: bob.id });

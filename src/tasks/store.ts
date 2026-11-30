@@ -45,6 +45,10 @@ export interface TaskRow {
    *  everyone on the task (nobody gets it personally); 'dm' = a direct message to each person on the task. */
   notifyTarget: 'group' | 'dm' | null;
   notifyGroupId: string | null;
+  /** Who gave this task to its owner (assigned when creating, or handed over), and when; null when the owner made it. */
+  assignedBy: string | null;
+  assignedByName: string | null;
+  assignedAt: string | null;
 }
 
 export interface TaskImage { id: string; width: number | null; height: number | null; createdAt: string }
@@ -55,6 +59,7 @@ export interface TaskDbRow {
   first_alert_sent_at: string | null; last_notified_at: string | null; created_by: string; created_at: string;
   updated_at: string; version: number; deleted_at: string | null; private: number;
   repeat: string | null; repeat_of: string | null; notify_target: string | null; notify_group_id: string | null;
+  assigned_by: string | null; assigned_at: string | null;
 }
 
 export function toTask(r: TaskDbRow): TaskRow {
@@ -68,6 +73,7 @@ export function toTask(r: TaskDbRow): TaskRow {
     firstAlertSentAt: r.first_alert_sent_at, lastNotifiedAt: r.last_notified_at, createdBy: r.created_by,
     createdAt: r.created_at, updatedAt: r.updated_at, version: r.version, deletedAt: r.deleted_at, assignees: [], private: r.private === 1, repeat, repeatOf: r.repeat_of ?? null, images: [], createdByName: null,
     notifyTarget: r.notify_target === 'group' || r.notify_target === 'dm' ? r.notify_target : null, notifyGroupId: r.notify_group_id ?? null,
+    assignedBy: r.assigned_by ?? null, assignedByName: null, assignedAt: r.assigned_at ?? null,
   };
 }
 
@@ -87,13 +93,14 @@ export function withAssignees(db: DB, tasks: TaskRow[]): TaskRow[] {
       .all(...chunk) as { id: string; task_id: string; width: number | null; height: number | null; created_at: string }[];
     for (const r of irows) (imgs.get(r.task_id) ?? imgs.set(r.task_id, []).get(r.task_id)!).push({ id: r.id, width: r.width, height: r.height, createdAt: r.created_at });
   }
-  const emails = [...new Set(tasks.map((t) => t.createdBy.toLowerCase()))];
+  const emails = [...new Set(tasks.flatMap((t) => [t.createdBy.toLowerCase(), ...(t.assignedBy ? [t.assignedBy.toLowerCase()] : [])]))];
   const names = new Map<string, string>();
   for (let i = 0; i < emails.length; i += 500) {
     const chunk = emails.slice(i, i + 500);
     for (const r of db.prepare(`SELECT email, name FROM people WHERE email IN (${chunk.map(() => '?').join(',')})`).all(...chunk) as { email: string; name: string }[]) names.set(r.email, r.name);
   }
-  return tasks.map((t) => ({ ...t, assignees: byTask.get(t.id) ?? [], images: imgs.get(t.id) ?? [], createdByName: names.get(t.createdBy.toLowerCase()) ?? null }));
+  return tasks.map((t) => ({ ...t, assignees: byTask.get(t.id) ?? [], images: imgs.get(t.id) ?? [], createdByName: names.get(t.createdBy.toLowerCase()) ?? null,
+    assignedByName: t.assignedBy ? names.get(t.assignedBy.toLowerCase()) ?? (t.assignedBy.split('@')[0] || null) : null }));
 }
 
 export const isAssignee = (db: DB, taskId: string, personId: number | null): boolean =>
@@ -545,4 +552,37 @@ function queueShareNotices(db: DB, taskId: string, a: { added: number[]; removed
   };
   for (const p of a.added) queue(p, 'added');
   for (const p of a.removed) queue(p, 'removed');
+}
+
+// ---------- assigning a task to someone else ----------
+
+/**
+ * Records that `actor` gave the task to its owner (assigned when creating it, or handed it over) and queues the owner's
+ * "*Ann assigned you a task*" WhatsApp. Runs inside the caller's transaction.
+ */
+export function markAssigned(db: DB, taskId: string, ownerId: number, actor: string, nowIso: string): void {
+  db.prepare(`UPDATE tasks SET assigned_by = ?, assigned_at = ? WHERE id = ?`).run(actor.toLowerCase(), nowIso, taskId);
+  const self = (db.prepare(`SELECT id FROM people WHERE email = ?`).get(actor.toLowerCase()) as { id: number } | undefined)?.id;
+  if (self === ownerId) return;
+  db.prepare(`DELETE FROM task_share_notices WHERE task_id = ? AND person_id = ? AND status = 'pending'`).run(taskId, ownerId);
+  db.prepare(`INSERT INTO task_share_notices (task_id, person_id, kind, actor, created_at, assigned) VALUES (?, ?, 'added', ?, ?, 1)`).run(taskId, ownerId, actor.toLowerCase(), nowIso);
+}
+
+/**
+ * Hand over: the owner gives the task to someone already on it. They become the owner (their list, their nudges);
+ * the previous owner stays on the task as a shared person. One transaction; activity 'handover'.
+ */
+export function handOver(db: DB, task: TaskRow, newOwnerId: number, actor: string, nowIso: string): TaskRow {
+  if (newOwnerId === task.ownerPersonId) return task;
+  if (!task.assignees.includes(newOwnerId)) throw new StoreError('validation', 'validation failed', { personId: 'Hand over to someone already on the task' });
+  const p = db.prepare(`SELECT active FROM people WHERE id = ?`).get(newOwnerId) as { active: number } | undefined;
+  if (!p || p.active !== 1) throw new StoreError('validation', 'validation failed', { personId: 'Choose an active team member' });
+  return db.transaction(() => {
+    const { next, changed, rearmed } = transition(task, { ownerPersonId: newOwnerId }, nowIso);
+    const set = [...task.assignees.filter((x) => x !== newOwnerId), task.ownerPersonId];
+    persist(db, task.id, task, next, changed, 'handover', actor, nowIso, rearmed,
+      { set, added: [task.ownerPersonId], removed: [newOwnerId] }, { from: task.ownerPersonId, to: newOwnerId });
+    markAssigned(db, task.id, newOwnerId, actor, nowIso);
+    return getTask(db, task.id)!;
+  })();
 }
