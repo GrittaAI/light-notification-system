@@ -2092,9 +2092,15 @@ function attachSwipe(wrap, row, link, t) {
 function taskRow(t) {
   const now = nowMs();
   const editable = canEditTask(t);
-  // a shared task names the others on it ("with Ravi +1"), from the point of view of the list being shown
-  const others = [t.ownerPersonId, ...(t.assignees || [])].filter((id) => id !== S.ownerId);
-  const shared = (t.assignees || []).length > 0 && others.length > 0;
+  // a shared task shows whose it is: the owner's and the others' pictures, and "Ann's task" or "Shared with Bob"
+  const isShared = (t.assignees || []).length > 0;
+  const ownerIsMe = t.ownerPersonId === myOwnerId();
+  // the people on a shared task, owner first (ringed), then up to 2 more and "+n"
+  const peopleStack = isShared && h('span', { class: 'people-stack', role: 'img',
+    'aria-label': `Owner ${personLite(t.ownerPersonId).name}; shared with ${t.assignees.map((i) => personLite(i).name).join(', ')}` },
+  avatar(personLite(t.ownerPersonId), 'xs owner'),
+  t.assignees.slice(0, 2).map((i) => avatar(personLite(i), 'xs')),
+  t.assignees.length > 2 && h('span', { class: 'avatar xs more' }, `+${t.assignees.length - 2}`));
   const done = t.status === 'done';
   const chip = t.dueAt && !done ? dueChip(t.dueAt, now) : null;
   const prog = checklistProgress(t);
@@ -2111,7 +2117,10 @@ function taskRow(t) {
     t.private && h('span', { class: 'meta' }, icon('lock'), 'Private'),
     t.notifyTarget === 'group' && h('span', { class: 'meta' }, icon('send'), groupLabel(t.notifyGroupId)),
     t.notifyTarget === 'dm' && h('span', { class: 'meta' }, icon('message-circle'), 'Personal'),
-    shared && h('span', { class: 'meta' }, icon('users'), `with ${firstName(personLite(others[0]).name)}${others.length > 1 ? ` +${others.length - 1}` : ''}`),
+    // a shared task says whose it is: "Ann's task" when someone else owns it, "Shared with Bob +1" when you do
+    isShared && h('span', { class: 'meta owner-meta' }, icon(ownerIsMe ? 'users' : 'user'),
+      ownerIsMe ? `Shared with ${firstName(personLite(t.assignees[0]).name)}${t.assignees.length > 1 ? ` +${t.assignees.length - 1}` : ''}`
+        : `${firstName(personLite(t.ownerPersonId).name)}’s task`),
     (t.priority === 'high' || t.priority === 'urgent') && h('span', { class: 'meta' }, icon('flag', `p-${t.priority}-c`), cap(t.priority)),
     t.version === 0 && h('span', { class: 'meta' }, icon('cloud-off'), 'Not synced'),
   ];
@@ -2124,6 +2133,7 @@ function taskRow(t) {
     h('span', { class: 'ring', 'aria-hidden': 'true' }, icon('check', 'xs')),
     link,
     h('span', { class: 'task-actions' },
+      peopleStack,
       editable && !done && h('button', { type: 'button', class: 'icon-btn hover-act', 'aria-label': `Snooze: ${t.title}`, title: 'Snooze', onclick: () => snoozeSheet(t.id) }, icon('alarm-clock', 'sm')),
       editable && h('button', { type: 'button', class: 'icon-btn hover-act', 'aria-label': done ? `Reopen: ${t.title}` : `Mark done: ${t.title}`, title: done ? 'Reopen' : 'Mark done',
         onclick: () => (done ? actOn(t.id, 'reopen') : markDone(t.id)) }, icon(done ? 'rotate-ccw' : 'circle-check-big', 'sm')),
@@ -2411,7 +2421,7 @@ function drawPeople(t, refs) {
   const ids = [t.ownerPersonId, ...(t.assignees || [])];
   fill(refs.peopleLead, ids.slice(0, 2).map((i) => avatar(personLite(i), 'sm')));
   refs.peopleVal.textContent = ids.length === 1 ? `Only ${ids[0] === myOwnerId() ? 'you' : firstName(personLite(ids[0]).name)}${canEditTask(t) ? ' · tap to share' : ''}`
-    : ids.map((i) => (i === myOwnerId() ? 'You' : firstName(personLite(i).name))).join(', ');
+    : ids.map((i, k) => `${i === myOwnerId() ? 'You' : firstName(personLite(i).name)}${k === 0 ? ' (owner)' : ''}`).join(', ');
 }
 
 /** Who is on the task: everyone listed gets it in their own list and their own WhatsApp nudge. */

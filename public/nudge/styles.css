@@ -698,3 +698,14 @@ label.private-row:has(.switch:disabled) { cursor: default; }
 .mention-opt { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 6px 10px; border: 0; border-radius: var(--r-s); background: transparent; color: var(--on-surface); font: inherit; text-align: left; cursor: pointer; }
 .mention-opt:hover, .mention-opt:focus-visible { background: var(--surface-container-highest); }
 .mention { color: var(--primary); font-weight: 600; }
+/* who a shared task belongs to: owner first (ringed), then the people it is shared with */
+.people-stack { display: inline-flex; align-items: center; margin-right: 6px; flex: none; }
+.people-stack .avatar.xs { width: 26px; height: 26px; font-size: 10px; border: 2px solid var(--surface); margin-left: -6px; }
+.people-stack .avatar.xs:first-child { margin-left: 0; }
+/* the owner on top, each next one tucked behind the one before it */
+.people-stack .avatar:nth-child(1) { z-index: 4; }
+.people-stack .avatar:nth-child(2) { z-index: 3; }
+.people-stack .avatar:nth-child(3) { z-index: 2; }
+.people-stack .avatar:nth-child(4) { z-index: 1; }
+.people-stack .avatar.owner { box-shadow: 0 0 0 2px var(--primary); margin-right: 4px; }
+.people-stack .avatar.more { background: var(--surface-container-highest); color: var(--on-surface-variant); font-weight: 600; }
