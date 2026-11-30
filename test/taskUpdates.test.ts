@@ -105,4 +105,36 @@ describe('task updates', () => {
     expect(updateMessage({ authorName: 'Ann', body: 'secret', isReply: false, photos: 0 }, { title: 'Doctor', private: true }))
       .toBe('*Ann posted an update on a private task*\n\nOpen Pushup Nudge to read it.');
   });
+
+  it('@tagging: someone not on the task is added and told; an involved person gets one "mentioned you" message', async () => {
+    const { t, annC, bob, cy, cyC, id, dms, run, post } = await setup();
+    const r = await post(annC, { body: '@bob Kumar and @cy please check', mentions: [bob.id, cy.id] });
+    expect(r.status).toBe(200);
+    expect(r.json[0].mentions).toEqual([bob.id, cy.id]);
+    // Cy was not on the task: now shared, so Cy can open and reply
+    const task = (await t.request('GET', `/api/app/tasks/${id}`, { cookie: annC })).json;
+    expect(task.assignees.sort()).toEqual([bob.id, cy.id].sort());
+    expect((await t.request('GET', `/api/app/tasks/${id}/updates`, { cookie: cyC })).status).toBe(200);
+    await run();
+    expect(dms.map((d) => d.chatId).sort()).toEqual(['919822222222@c.us', '919833333333@c.us']); // one each, no "added you" too
+    expect(dms.every((d) => d.text.startsWith('*ann mentioned you in an update*'))).toBe(true);
+    expect((t.db.prepare(`SELECT COUNT(*) AS n FROM task_share_notices`).get() as { n: number }).n).toBe(0);
+    // a reply tagging Ann (the owner, involved): she gets "mentioned you in a reply"
+    const ann = (t.db.prepare(`SELECT id FROM people WHERE email = 'ann@example.com'`).get() as { id: number }).id;
+    await post(cyC, { body: '@ann done', parentId: r.json[0].id, mentions: [ann] });
+    await run(1);
+    const toAnn = dms.filter((d) => d.chatId === '919811111111@c.us');
+    expect(toAnn).toHaveLength(1);
+    expect(toAnn[0]!.text.startsWith('*cy mentioned you in a reply*')).toBe(true);
+  });
+
+  it('@tagging rules: active people only; on a private task only people already on it', async () => {
+    const { t, annC, bob, cy, id, task, post } = await setup();
+    t.db.prepare(`UPDATE people SET active = 0 WHERE id = ?`).run(cy.id);
+    expect((await post(annC, { body: 'x', mentions: [cy.id] })).json.fields.mentions).toMatch(/active/);
+    t.db.prepare(`UPDATE people SET active = 1 WHERE id = ?`).run(cy.id);
+    await t.request('PUT', `/api/app/tasks/${id}`, { cookie: annC, body: { title: 'Client demo', private: true, baseVersion: task.version } });
+    expect((await post(annC, { body: 'x', mentions: [cy.id] })).json.fields.mentions).toMatch(/private/);
+    expect((await post(annC, { body: '@bob ok', mentions: [bob.id] })).status).toBe(200);
+  });
 });

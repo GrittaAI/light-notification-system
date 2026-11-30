@@ -691,3 +691,10 @@ label.private-row:has(.switch:disabled) { cursor: default; }
 .tab-viewport { position: relative; overflow-x: clip; touch-action: pan-y; }
 .tab-panel.tab-peek { position: absolute; top: 0; left: 0; right: 0; }
 .tab-panel { backface-visibility: hidden; }
+/* @mentions */
+.mention-wrap { position: relative; flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.mention-list { position: absolute; left: 0; right: 0; top: 100%; z-index: 20; margin-top: 4px; background: var(--surface-container-high); border: 1px solid var(--outline-variant); border-radius: var(--r-m); box-shadow: var(--shadow-2); padding: 4px; display: flex; flex-direction: column; max-height: 260px; overflow-y: auto; }
+.mention-list[hidden] { display: none; }
+.mention-opt { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 6px 10px; border: 0; border-radius: var(--r-s); background: transparent; color: var(--on-surface); font: inherit; text-align: left; cursor: pointer; }
+.mention-opt:hover, .mention-opt:focus-visible { background: var(--surface-container-highest); }
+.mention { color: var(--primary); font-weight: 600; }

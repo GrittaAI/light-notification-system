@@ -247,10 +247,16 @@ export function createNudgeMcpServer(api: Api, user: SessionUser, opts: { appNam
   server.registerTool('post_update', {
     title: 'Post an update on a task',
     description: 'Posts a progress update (or a reply to one, with reply_to = its id) on a task, as the signed-in person. Everyone involved in the task gets it as a direct WhatsApp message. Anyone who can see the task may post.',
-    inputSchema: z.object({ task_id: z.string(), text: z.string().min(1).max(5000), reply_to: z.string().optional().describe('The update id to reply to (from get_task)') }),
+    inputSchema: z.object({
+      task_id: z.string(), text: z.string().min(1).max(5000), reply_to: z.string().optional().describe('The update id to reply to (from get_task)'),
+      tag: z.array(z.union([z.string(), z.number()])).max(20).optional().describe('Team members to @tag (names or ids): they get a WhatsApp, and are added to the task if not on it (private tasks: only people on it)'),
+    }),
   }, run(async (a) => {
+    const people = a.tag ? await Promise.all(a.tag.map((r) => resolvePerson(r, 'team'))) : [];
+    let text = a.text;
+    for (const p of people) if (!text.includes(`@${p.name}`)) text = `@${p.name} ${text}`;
     const ups = await call<{ id: string; authorName: string; body: string; createdAt: string }[]>('PUT', `/api/app/tasks/${encodeURIComponent(a.task_id)}/updates/${crypto.randomUUID()}`,
-      { body: a.text, ...(a.reply_to && { parentId: a.reply_to }) });
+      { body: text, ...(a.reply_to && { parentId: a.reply_to }), ...(people.length && { mentions: people.map((p) => p.id) }) });
     return { posted: true, latest: ups.slice(0, 3).map((u) => ({ id: u.id, by: u.authorName, at: fmtIst(u.createdAt), text: u.body })) };
   }));
 

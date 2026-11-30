@@ -21,6 +21,8 @@ export interface TaskUpdate {
   body: string;
   createdAt: string;
   editedAt: string | null;
+  /** People @tagged in it (person ids). */
+  mentions: number[];
   images: UpdateImage[];
   replies: TaskUpdate[];
 }
@@ -28,9 +30,13 @@ export interface TaskUpdate {
 export const updateInputSchema = z.object({
   body: z.string({ error: 'Write something first' }).trim().min(1, 'Write something first').max(MAX_UPDATE_CHARS, `Use at most ${MAX_UPDATE_CHARS} characters`),
   parentId: z.string().regex(UUID_V4, 'parentId must be a UUID v4').nullable().optional(),
+  /** People @tagged (person ids): they are told, and added to the task when they are not on it yet. */
+  mentions: z.array(z.number().int().positive()).max(20, 'Tag at most 20 people').optional(),
 });
 
-interface Row { id: string; task_id: string; parent_id: string | null; author: string; author_name: string; body: string; created_at: string; edited_at: string | null; deleted_at: string | null }
+interface Row { id: string; task_id: string; parent_id: string | null; author: string; author_name: string; body: string; created_at: string; edited_at: string | null; deleted_at: string | null; mentions: string | null }
+
+const parseMentions = (raw: string | null): number[] => { try { const v = JSON.parse(raw ?? '[]'); return Array.isArray(v) ? v.filter((x) => Number.isInteger(x)) : []; } catch { return []; } };
 
 /** The task's updates, newest first, each with its replies (oldest first) and photos. Deleted ones are left out. */
 export function listUpdates(db: DB, taskId: string): TaskUpdate[] {
@@ -42,7 +48,7 @@ export function listUpdates(db: DB, taskId: string): TaskUpdate[] {
   for (const r of rows) {
     byId.set(r.id, {
       id: r.id, taskId: r.task_id, parentId: r.parent_id, author: r.author, authorName: r.author_name, authorPersonId: people.get(r.author) ?? null,
-      body: r.body, createdAt: r.created_at, editedAt: r.edited_at, images: [], replies: [],
+      body: r.body, createdAt: r.created_at, editedAt: r.edited_at, mentions: parseMentions(r.mentions), images: [], replies: [],
     });
   }
   for (const i of imgs) byId.get(i.update_id)?.images.push({ id: i.id, width: i.width, height: i.height });
@@ -56,6 +62,36 @@ export function listUpdates(db: DB, taskId: string): TaskUpdate[] {
 
 /** People involved in a task: the owner and everyone on it. */
 const involved = (task: TaskRow) => [...new Set([task.ownerPersonId, ...task.assignees])];
+
+/**
+ * Checks @mentions: active team members; on a private task only people already on it. Returns those not on the task
+ * yet (they get added). The author tagging themselves is ignored.
+ */
+function checkMentions(db: DB, task: TaskRow, mentions: number[], authorId: number | null): { tagged: number[]; toAdd: number[] } {
+  const tagged = [...new Set(mentions)].filter((p) => p !== authorId);
+  const on = new Set(involved(task));
+  for (const p of tagged) {
+    const r = db.prepare(`SELECT active FROM people WHERE id = ?`).get(p) as { active: number } | undefined;
+    if (!r || r.active !== 1) throw new StoreError('validation', 'validation failed', { mentions: 'Tag active people from the team' });
+    if (task.private && !on.has(p)) throw new StoreError('validation', 'validation failed', { mentions: 'On a private task you can only tag people already on it' });
+  }
+  return { tagged, toAdd: tagged.filter((p) => !on.has(p)) };
+}
+
+/** Adds tagged people to the task (shared) and queues their notices; runs inside the post's transaction. */
+function applyMentions(db: DB, task: TaskRow, updateId: string, m: { tagged: number[]; toAdd: number[] }, actor: { email: string; personId: number | null }, nowIso: string): void {
+  if (m.toAdd.length) {
+    const ins = db.prepare(`INSERT OR IGNORE INTO task_assignees (task_id, person_id, added_by, added_at) VALUES (?, ?, ?, ?)`);
+    for (const p of m.toAdd) ins.run(task.id, p, actor.email, nowIso);
+    // the task's people changed: other devices must pull it (and stale edits see a conflict)
+    db.prepare(`UPDATE tasks SET version = version + 1, updated_at = ? WHERE id = ?`).run(nowIso, task.id);
+    db.prepare(`INSERT INTO task_activity (task_id, at, actor, action, details) VALUES (?, ?, ?, 'update', ?)`)
+      .run(task.id, nowIso, actor.email, JSON.stringify({ fields: ['assignees'], changes: {}, assignees: { added: m.toAdd, removed: [] }, via: 'mention' }));
+  }
+  const tag = db.prepare(`INSERT INTO task_update_notices (update_id, person_id, created_at, mentioned) VALUES (?, ?, ?, 1)
+    ON CONFLICT(update_id, person_id) DO UPDATE SET mentioned = 1 WHERE status = 'pending'`);
+  for (const p of m.tagged) if (p !== actor.personId) tag.run(updateId, p, nowIso);
+}
 
 /**
  * Posts an update (or a reply with parentId). Idempotent by id: the same id again returns the existing post unchanged
@@ -73,26 +109,36 @@ export function postUpdate(db: DB, task: TaskRow, id: string, input: unknown, ac
     if (!p) throw new StoreError('validation', 'validation failed', { parentId: 'That update no longer exists' });
     if (p.parent_id) throw new StoreError('validation', 'validation failed', { parentId: 'Reply to the update, not to a reply' });
   }
+  const m = checkMentions(db, task, v.mentions ?? [], actor.personId);
   db.transaction(() => {
-    db.prepare(`INSERT INTO task_updates (id, task_id, parent_id, author, author_name, body, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`)
-      .run(id, task.id, v.parentId ?? null, actor.email.toLowerCase(), actor.name, v.body, nowIso);
+    db.prepare(`INSERT INTO task_updates (id, task_id, parent_id, author, author_name, body, created_at, mentions) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(id, task.id, v.parentId ?? null, actor.email.toLowerCase(), actor.name, v.body, nowIso, m.tagged.length ? JSON.stringify(m.tagged) : null);
     // other devices see the new summary on their next pull; the version is NOT bumped (no edit conflicts)
     db.prepare(`UPDATE tasks SET updated_at = ? WHERE id = ?`).run(nowIso, task.id);
     if (actor.personId !== null) seen(db, task.id, actor.personId, nowIso);
     const ins = db.prepare(`INSERT OR IGNORE INTO task_update_notices (update_id, person_id, created_at) VALUES (?, ?, ?)`);
     for (const p of involved(task)) if (p !== actor.personId) ins.run(id, p, nowIso);
+    applyMentions(db, task, id, m, actor, nowIso);
   })();
   return { created: true };
 }
 
 /** Changes the text of one's own update (the superadmin may edit any). */
-export function editUpdate(db: DB, task: TaskRow, id: string, input: unknown, actor: { email: string; superadmin: boolean }, nowIso: string): void {
-  const r = db.prepare(`SELECT author FROM task_updates WHERE id = ? AND task_id = ? AND deleted_at IS NULL`).get(id, task.id) as { author: string } | undefined;
+export function editUpdate(db: DB, task: TaskRow, id: string, input: unknown, actor: { email: string; superadmin: boolean; personId?: number | null }, nowIso: string): void {
+  const r = db.prepare(`SELECT author, mentions FROM task_updates WHERE id = ? AND task_id = ? AND deleted_at IS NULL`).get(id, task.id) as { author: string; mentions: string | null } | undefined;
   if (!r) throw new StoreError('not_found', 'not found');
   if (r.author !== actor.email.toLowerCase() && !actor.superadmin) throw new StoreError('validation', 'validation failed', { id: 'You can only edit your own updates' });
-  const v = parseOrThrow(updateInputSchema.pick({ body: true }), input);
-  db.prepare(`UPDATE task_updates SET body = ?, edited_at = ? WHERE id = ?`).run(v.body, nowIso, id);
-  db.prepare(`UPDATE tasks SET updated_at = ? WHERE id = ?`).run(nowIso, task.id);
+  const v = parseOrThrow(updateInputSchema.pick({ body: true, mentions: true }), input);
+  const before = parseMentions(r.mentions);
+  const authorId = (db.prepare(`SELECT id FROM people WHERE email = ?`).get(r.author) as { id: number } | undefined)?.id ?? null;
+  // people newly tagged by the edit are told (and added) too; earlier tags stay as they were
+  const m = v.mentions ? checkMentions(db, task, v.mentions.filter((p) => !before.includes(p)), authorId) : { tagged: [], toAdd: [] };
+  db.transaction(() => {
+    db.prepare(`UPDATE task_updates SET body = ?, edited_at = ?, mentions = ? WHERE id = ?`)
+      .run(v.body, nowIso, v.mentions ? JSON.stringify([...new Set([...before, ...m.tagged])]) : r.mentions, id);
+    db.prepare(`UPDATE tasks SET updated_at = ? WHERE id = ?`).run(nowIso, task.id);
+    applyMentions(db, task, id, m, { email: actor.email, personId: authorId }, nowIso);
+  })();
 }
 
 /** Deletes one's own update (with its replies and photos). Idempotent. */

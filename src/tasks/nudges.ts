@@ -478,11 +478,12 @@ export async function sendShareNotices(db: DB, deps: NudgeDeps, now: Date, setti
 const UPDATE_TEXT_MAX = 700;
 
 /** The direct message for a new update or reply. Private tasks never show their title or the text. */
-export function updateMessage(u: { authorName: string; body: string; isReply: boolean; photos: number }, task: Pick<TaskRow, 'title' | 'private'>): string {
+export function updateMessage(u: { authorName: string; body: string; isReply: boolean; photos: number; mentioned?: boolean }, task: Pick<TaskRow, 'title' | 'private'>): string {
   const who = oneLine(u.authorName);
-  if (task.private) return [`*${who} ${u.isReply ? 'replied on' : 'posted an update on'} a private task*`, '', 'Open Pushup Nudge to read it.'].join('\n');
+  const what = u.mentioned ? `mentioned you in ${u.isReply ? 'a reply' : 'an update'}` : u.isReply ? 'replied' : 'posted an update';
+  if (task.private) return [`*${who} ${u.mentioned ? what : u.isReply ? 'replied' : 'posted an update'} on a private task*`, '', 'Open Pushup Nudge to read it.'].join('\n');
   const text = u.body.length > UPDATE_TEXT_MAX ? `${u.body.slice(0, UPDATE_TEXT_MAX)}…` : u.body;
-  const lines = [`*${who} ${u.isReply ? 'replied' : 'posted an update'}*`, `*${oneLine(task.title)}*`, '', text];
+  const lines = [`*${who} ${what}*`, `*${oneLine(task.title)}*`, '', text];
   if (u.photos) lines.push('', `_${u.photos === 1 ? '1 photo' : `${u.photos} photos`} in the app_`);
   return lines.join('\n');
 }
@@ -494,9 +495,9 @@ export function updateMessage(u: { authorName: string; body: string; isReply: bo
  */
 export async function sendUpdateNotices(db: DB, deps: NudgeDeps, now: Date): Promise<number> {
   const rows = db.prepare(
-    `SELECT n.id, n.person_id, n.created_at, n.attempts, u.id AS update_id, u.task_id, u.parent_id, u.author_name, u.body, u.deleted_at
+    `SELECT n.id, n.person_id, n.created_at, n.attempts, n.mentioned, u.id AS update_id, u.task_id, u.parent_id, u.author_name, u.body, u.deleted_at
      FROM task_update_notices n JOIN task_updates u ON u.id = n.update_id WHERE n.status = 'pending' ORDER BY n.id LIMIT 50`,
-  ).all() as { id: number; person_id: number; created_at: string; attempts: number; update_id: string; task_id: string; parent_id: string | null; author_name: string; body: string; deleted_at: string | null }[];
+  ).all() as { id: number; person_id: number; created_at: string; attempts: number; mentioned: number; update_id: string; task_id: string; parent_id: string | null; author_name: string; body: string; deleted_at: string | null }[];
   const finish = db.prepare(`UPDATE task_update_notices SET status = ?, done_at = ?, last_error = ? WHERE id = ?`);
   const retry = db.prepare(`UPDATE task_update_notices SET attempts = attempts + 1, last_error = ? WHERE id = ?`);
   const nowIso = now.toISOString();
@@ -512,7 +513,7 @@ export async function sendUpdateNotices(db: DB, deps: NudgeDeps, now: Date): Pro
     if (person.id !== task.ownerPersonId && !task.assignees.includes(person.id)) { finish.run('skipped', nowIso, 'no longer on the task', n.id); continue; }
     if (!person.whatsapp) { finish.run('skipped', nowIso, 'no whatsapp number', n.id); continue; }
     const photos = (db.prepare(`SELECT COUNT(*) AS c FROM task_images WHERE update_id = ? AND deleted_at IS NULL`).get(n.update_id) as { c: number }).c;
-    const text = updateMessage({ authorName: n.author_name, body: n.body, isReply: !!n.parent_id, photos }, task);
+    const text = updateMessage({ authorName: n.author_name, body: n.body, isReply: !!n.parent_id, photos, mentioned: n.mentioned === 1 }, task);
     try {
       await deps.whatsapp.sendDirectMessage(`${person.whatsapp}@c.us`, text);
       finish.run('sent', nowIso, null, n.id);

@@ -186,8 +186,8 @@ export function enqueue(outbox, op) {
   // task updates (posts, replies, edits): an edit of a post that was never sent just changes the queued text
   if (op.kind === 'update-put') {
     const i2 = outbox.findIndex((e) => e.kind === 'update-put' && e.updateId === op.updateId);
-    if (i2 >= 0) return outbox.map((e, k) => (k === i2 ? { ...e, body: op.body } : e));
-    return [...outbox, { seq, taskId: op.taskId, kind: 'update-put', updateId: op.updateId, body: op.body, parentId: op.parentId || null }];
+    if (i2 >= 0) return outbox.map((e, k) => (k === i2 ? { ...e, body: op.body, ...(op.mentions && { mentions: op.mentions }) } : e));
+    return [...outbox, { seq, taskId: op.taskId, kind: 'update-put', updateId: op.updateId, body: op.body, parentId: op.parentId || null, ...(op.mentions && op.mentions.length && { mentions: op.mentions }) }];
   }
   if (op.kind === 'update-delete') {
     // deleting a post that was never sent: forget it (and its photos)
@@ -255,7 +255,7 @@ export function requestFor(entry, baseVersion) {
     return { method: 'PUT', path: `/api/app/tasks/${id}/images/${entry.imageId}`, body: { data: entry.data, ...(entry.width && { width: entry.width, height: entry.height }), ...(entry.updateId && { updateId: entry.updateId }) } };
   }
   if (entry.kind === 'update-put') {
-    return { method: 'PUT', path: `/api/app/tasks/${id}/updates/${entry.updateId}`, body: { body: entry.body, ...(entry.parentId && { parentId: entry.parentId }) } };
+    return { method: 'PUT', path: `/api/app/tasks/${id}/updates/${entry.updateId}`, body: { body: entry.body, ...(entry.parentId && { parentId: entry.parentId }), ...(entry.mentions && { mentions: entry.mentions }) } };
   }
   if (entry.kind === 'update-delete') return { method: 'DELETE', path: `/api/app/tasks/${id}/updates/${entry.updateId}`, body: undefined };
   if (entry.kind === 'image-delete') return { method: 'DELETE', path: `/api/app/tasks/${id}/images/${entry.imageId}`, body: undefined };

@@ -326,9 +326,9 @@ function markUpdatesSeen(id) {
   if (S.online) api('POST', `/api/app/tasks/${encodeURIComponent(id)}/updates-seen`, {}).catch(() => {});
 }
 /** Posts an update (or a reply), offline-first; photos follow it in the queue. */
-function postUpdate(taskId, text, parentId, photos = []) {
+function postUpdate(taskId, text, parentId, photos = [], mentions = []) {
   const updateId = crypto.randomUUID();
-  enqueueOnly({ taskId, kind: 'update-put', updateId, body: text, parentId: parentId || null });
+  enqueueOnly({ taskId, kind: 'update-put', updateId, body: text, parentId: parentId || null, mentions });
   for (const p of photos) enqueueOnly({ taskId, kind: 'image-put', imageId: p.id, data: p.data, width: p.width, height: p.height, updateId });
   drawFeed(taskId);
 }
@@ -344,7 +344,7 @@ function feedItems(taskId) {
   const known = new Set(server.flatMap((u) => [u.id, ...u.replies.map((r) => r.id)]));
   const apply = (u) => (edits.has(u.id) ? { ...u, body: edits.get(u.id).body, pending: true } : u);
   let list = server.filter((u) => !deleted.has(u.id)).map((u) => ({ ...apply(u), replies: u.replies.filter((r) => !deleted.has(r.id)).map(apply) }));
-  const fresh = queued.filter((e) => !known.has(e.updateId)).map((e) => ({ id: e.updateId, parentId: e.parentId, body: e.body, ...mine, createdAt: null, pending: true, images: [], localPhotos: photosOf(e.updateId), replies: [] }));
+  const fresh = queued.filter((e) => !known.has(e.updateId)).map((e) => ({ id: e.updateId, parentId: e.parentId, body: e.body, mentions: e.mentions || [], ...mine, createdAt: null, pending: true, images: [], localPhotos: photosOf(e.updateId), replies: [] }));
   for (const r of fresh.filter((x) => x.parentId)) { const p = list.find((u) => u.id === r.parentId); if (p) p.replies.push(r); }
   list = [...fresh.filter((x) => !x.parentId).reverse(), ...list];
   return list;
@@ -356,18 +356,80 @@ function updatePhotos(taskId, u) {
   return h('div', { class: 'photo-strip upd-photos' }, imgs.map((img, i) => h('button', { type: 'button', class: 'photo-thumb', 'aria-label': `Photo ${i + 1} of ${imgs.length}`,
     onclick: () => photoViewer(imgs, i, srcOf, null) }, h('img', { src: img.src, alt: '', loading: 'lazy' }))));
 }
+/**
+ * @mentions for a text box: typing "@" (and a few letters) shows team members to pick; a pick inserts "@Full Name ".
+ * On a private task only people already on it are offered. `tagged()` = the picked people still named in the text.
+ */
+function withMentions(box, taskId) {
+  const picked = new Map(); // person id -> name
+  const list = h('div', { class: 'mention-list', role: 'listbox', 'aria-label': 'Tag someone', hidden: true });
+  const wrap = h('div', { class: 'mention-wrap' });
+  const query = () => {
+    const before = box.value.slice(0, box.selectionStart || 0);
+    const m = /(^|\s)@([^\s@]{0,20})$/.exec(before);
+    return m ? { q: m[2].toLowerCase(), at: before.length - m[2].length - 1 } : null;
+  };
+  const people = () => {
+    const t = S.tasks.get(taskId);
+    const team = (S.meta.team || []).filter((p) => p.id !== myOwnerId());
+    if (t && t.private) { const on = new Set([t.ownerPersonId, ...(t.assignees || [])]); return team.filter((p) => on.has(p.id)); }
+    return team;
+  };
+  const close = () => { list.hidden = true; };
+  const draw = () => {
+    const q = query();
+    if (!q) return close();
+    const hits = people().filter((p) => p.name.toLowerCase().split(/\s+/).some((w) => w.startsWith(q.q)) || p.name.toLowerCase().startsWith(q.q)).slice(0, 6);
+    if (!hits.length) return close();
+    fill(list, hits.map((p) => h('button', { type: 'button', role: 'option', class: 'mention-opt', onmousedown: (ev) => ev.preventDefault(),
+      onclick: () => {
+        const cur = query() || q;
+        const text = `@${p.name} `;
+        box.value = box.value.slice(0, cur.at) + text + box.value.slice(box.selectionStart || cur.at);
+        const caret = cur.at + text.length;
+        box.setSelectionRange(caret, caret);
+        picked.set(p.id, p.name);
+        close();
+        box.focus();
+        box.dispatchEvent(new Event('input', { bubbles: true }));
+      } }, avatar(p, 'xs'), h('span', {}, p.name))));
+    list.hidden = false;
+  };
+  box.addEventListener('input', draw);
+  box.addEventListener('click', draw);
+  box.addEventListener('blur', () => setTimeout(close, 150));
+  box.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') close(); });
+  return {
+    wrap: (...kids) => fill(wrap, ...kids, list),
+    tagged: () => [...picked].filter(([, name]) => box.value.includes(`@${name}`)).map(([id]) => id),
+    reset: () => { picked.clear(); close(); },
+  };
+}
+/** The update text with the tagged people's "@Name" highlighted. */
+function updateBody(u) {
+  const names = (u.mentions || []).map((id) => personLite(id).name).filter((n) => n && n !== 'Someone').sort((a, b) => b.length - a.length);
+  if (!names.length) return u.body;
+  const esc = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`(@(?:${names.map(esc).join('|')}))`, 'g');
+  return u.body.split(re).map((part, i) => (i % 2 ? h('span', { class: 'mention' }, part) : part));
+}
 const canChangeUpdate = (u) => !!S.me && (u.author === S.me.email || S.me.role === 'superadmin');
 function updateCard(taskId, u, isReply) {
   const card = h(isReply ? 'div' : 'article', { class: isReply ? 'upd-reply' : 'upd-card', 'data-id': u.id });
   const person = u.authorPersonId ? personLite(u.authorPersonId) : { id: 0, name: u.authorName, avatarAt: null };
   const name = u.author && S.me && u.author === S.me.email ? 'You' : u.authorName;
-  const body = h('p', { class: 'upd-text' }, u.body);
+  const body = h('p', { class: 'upd-text' }, updateBody(u));
   const edit = () => {
     const box = h('textarea', { class: 'textarea', rows: '3', maxlength: '5000', 'aria-label': 'Edit update' });
     box.value = u.body;
-    body.replaceWith(h('div', { class: 'stack upd-edit' }, box, h('div', { class: 'row' }, h('span', { class: 'spacer' }),
+    const men = withMentions(box, taskId);
+    body.replaceWith(h('div', { class: 'stack upd-edit' }, men.wrap(box), h('div', { class: 'row' }, h('span', { class: 'spacer' }),
       h('button', { type: 'button', class: 'btn text', onclick: () => drawFeed(taskId) }, 'Cancel'),
-      h('button', { type: 'button', class: 'btn', onclick: () => { const v = box.value.trim(); if (v && v !== u.body) enqueueOnly({ taskId, kind: 'update-put', updateId: u.id, body: v }); drawFeed(taskId); } }, 'Save'))));
+      h('button', { type: 'button', class: 'btn', onclick: () => {
+        const v = box.value.trim();
+        if (v && v !== u.body) enqueueOnly({ taskId, kind: 'update-put', updateId: u.id, body: v, mentions: [...new Set([...(u.mentions || []), ...men.tagged()])] });
+        drawFeed(taskId);
+      } }, 'Save'))));
     autoRows(box, 12);
     box.focus();
   };
@@ -380,10 +442,11 @@ function updateCard(taskId, u, isReply) {
   };
   const replyBox = h('div', { class: 'upd-reply-box', hidden: true });
   const openReply = () => {
-    const box = h('textarea', { class: 'textarea', rows: '2', maxlength: '5000', placeholder: 'Write a reply…', 'aria-label': 'Reply' });
-    const send = h('button', { type: 'button', class: 'btn', disabled: true, onclick: () => { const v = box.value.trim(); if (!v) return; postUpdate(taskId, v, u.id); } }, 'Reply');
+    const box = h('textarea', { class: 'textarea', rows: '2', maxlength: '5000', placeholder: 'Write a reply… (type @ to tag someone)', 'aria-label': 'Reply' });
+    const men = withMentions(box, taskId);
+    const send = h('button', { type: 'button', class: 'btn', disabled: true, onclick: () => { const v = box.value.trim(); if (!v) return; postUpdate(taskId, v, u.id, [], men.tagged()); } }, 'Reply');
     box.addEventListener('input', () => { send.disabled = !box.value.trim(); autoRows(box, 8); });
-    fill(replyBox, box, h('div', { class: 'row' }, h('span', { class: 'spacer' }), h('button', { type: 'button', class: 'btn text', onclick: () => { replyBox.hidden = true; } }, 'Cancel'), send));
+    fill(replyBox, men.wrap(box), h('div', { class: 'row' }, h('span', { class: 'spacer' }), h('button', { type: 'button', class: 'btn text', onclick: () => { replyBox.hidden = true; } }, 'Cancel'), send));
     replyBox.hidden = false;
     box.focus();
   };
@@ -411,7 +474,8 @@ function drawFeed(taskId) {
 /** The writing box: text, photos (up to 4), the mic, Post. */
 function updateComposer(taskId) {
   const st = { photos: [] };
-  const box = h('textarea', { class: 'upd-input', id: 'upd-text', rows: '2', maxlength: '5000', placeholder: 'Write an update…', 'aria-label': 'Write an update' });
+  const box = h('textarea', { class: 'upd-input', id: 'upd-text', rows: '2', maxlength: '5000', placeholder: 'Write an update… (type @ to tag someone)', 'aria-label': 'Write an update' });
+  const men = withMentions(box, taskId);
   const postBtn = h('button', { type: 'button', class: 'btn', id: 'upd-post', disabled: true }, 'Post');
   const photosEl = h('div', {});
   const sync = () => { postBtn.disabled = !box.value.trim(); };
@@ -429,12 +493,16 @@ function updateComposer(taskId) {
   postBtn.addEventListener('click', () => {
     const text = box.value.trim();
     if (!text) return;
-    postUpdate(taskId, text, null, st.photos);
-    box.value = ''; st.photos = []; autoRows(box, 10); drawPhotos(); sync();
+    const tagged = men.tagged();
+    postUpdate(taskId, text, null, st.photos, tagged);
+    box.value = ''; st.photos = []; men.reset(); autoRows(box, 10); drawPhotos(); sync();
+    const t = S.tasks.get(taskId);
+    const added = tagged.filter((p) => t && p !== t.ownerPersonId && !(t.assignees || []).includes(p));
+    if (added.length) toast(`${added.map((p) => firstName(personLite(p).name)).join(', ')} will be added to this task`);
     toast(S.online ? 'Update posted' : 'Update saved; it will post when you are online');
   });
   return h('div', { class: 'upd-composer' },
-    h('div', { class: 'upd-compose-row' }, meAvatar('sm'), box),
+    h('div', { class: 'upd-compose-row' }, meAvatar('sm'), men.wrap(box)),
     photosEl,
     h('div', { class: 'row upd-tools' },
       h('label', { class: 'icon-btn tonal', for: 'upd-photo-file', title: 'Add photo', 'aria-label': 'Add photo' }, icon('image-plus', 'sm'), fileIn),
