@@ -709,3 +709,10 @@ label.private-row:has(.switch:disabled) { cursor: default; }
 .people-stack .avatar:nth-child(4) { z-index: 1; }
 .people-stack .avatar.owner { box-shadow: 0 0 0 2px var(--primary); margin-right: 4px; }
 .people-stack .avatar.more { background: var(--surface-container-highest); color: var(--on-surface-variant); font-weight: 600; }
+/* task list groups: Personal / Shared */
+.group-head { display: flex; align-items: center; gap: 8px; margin: 20px 0 0; padding: 0 4px 8px; font-size: 18px; line-height: 24px; font-weight: 500; color: var(--on-surface); border-bottom: 1px solid var(--outline-variant); }
+.group-head:first-child { margin-top: 4px; }
+.group-head .count { margin-left: 2px; color: var(--on-surface-variant); font-size: 14px; font-weight: 400; }
+.group-head .icon { color: var(--primary); }
+.group-head.sm { margin: 12px 0 0; padding: 0 4px 6px; font-size: 15px; line-height: 20px; }
+.day-groups .group-head.sm:first-child { margin-top: 4px; }

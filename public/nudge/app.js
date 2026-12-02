@@ -2009,6 +2009,16 @@ function renderCalendar(box) {
     }, h('span', { class: 'cal-num' }, String(c.day)), dot ? h('span', { class: 'cal-dot ' + dot, 'aria-hidden': 'true' }) : h('span', { class: 'cal-dot none', 'aria-hidden': 'true' }));
   }));
   const dayTasks = tasksOnDay(tasks, S.cal.sel);
+  // the day's tasks, as Personal and Shared when it has both (the same split as the list view)
+  const dayList = (list) => {
+    const mine = list.filter((t) => !isSharedTask(t));
+    const shared = list.filter(isSharedTask);
+    if (!mine.length || !shared.length) return h('ul', { class: 'list' }, list.map((t) => taskRow(t)));
+    const part = (id, ic, title, items) => [
+      h('h3', { class: 'group-head sm', id }, icon(ic, 'xs'), title, h('span', { class: 'count' }, String(items.length))),
+      h('ul', { class: 'list' }, items.map((t) => taskRow(t)))];
+    return h('div', { class: 'day-groups' }, part('cal-group-personal', 'user', 'Personal', mine), part('cal-group-shared', 'users', 'Shared', shared));
+  };
   const editable = canEditOwner(S.ownerId);
   const canAddHere = editable && S.cal.sel >= todayKey;
   // a picked day presets the time: today = 30 minutes from now, a later day = 9:00 AM
@@ -2029,8 +2039,7 @@ function renderCalendar(box) {
         h('span', {}, h('span', { class: 'cal-dot open' }), 'Due'), h('span', {}, h('span', { class: 'cal-dot overdue' }), 'Overdue'), h('span', {}, h('span', { class: 'cal-dot done' }), 'Done'))),
     h('section', { 'aria-label': dayTitle },
       h('h2', { class: 'subhead' }, dayTitle, h('span', { class: 'count' }, String(dayTasks.length || ''))),
-      dayTasks.length
-        ? h('ul', { class: 'list' }, dayTasks.map((t) => taskRow(t)))
+      dayTasks.length ? dayList(dayTasks)
         : h('div', { class: 'cal-empty' }, h('p', { class: 'muted' }, 'Nothing due this day.'),
           canAddHere && h('button', { type: 'button', class: 'btn tonal', id: 'cal-add', onclick: addForDay }, icon('plus'), 'Add a task')),
       dayTasks.length > 0 && canAddHere && h('div', { class: 'cal-add-row' }, h('button', { type: 'button', class: 'btn text', id: 'cal-add', onclick: addForDay }, icon('plus'), 'Add a task on this day'))),
@@ -2041,6 +2050,9 @@ function renderCalendar(box) {
   const sel = route().name === 'task' ? route().id : null;
   if (sel) { const row = box.querySelector(`[data-id="${CSS.escape(sel)}"] .task`); if (row) row.classList.add('selected'); }
 }
+
+/** Shared = shared with others, or someone else's task this person is on (vs Personal: only this list's owner). */
+const isSharedTask = (t) => (t.assignees || []).length > 0 || t.ownerPersonId !== S.ownerId;
 
 function section(key, title, tasks, cls, collapsible) {
   if (tasks.length === 0) return null;
@@ -2087,11 +2099,27 @@ function renderHomeList() {
       editable && h('button', { type: 'button', class: 'btn tonal', onclick: () => newTaskSheet() }, icon('plus'), 'New task')));
   }
   const sel = route().name === 'task' ? route().id : null;
-  for (const s of [
-    section('overdue', 'Overdue', g.overdue, 'overdue'), section('today', 'Today', g.today, 'today'),
-    section('upcoming', 'Upcoming', g.upcoming, 'upcoming'), section('none', 'No date', g.none, 'none'),
-    section('done', 'Completed', g.done, 'done', true),
-  ]) if (s) box.append(s);
+  // Personal (only this list's owner) and Shared (shared with others, or someone else's task you are on) as two groups,
+  // each with its own date sections; one kind only = the plain list. Completed stays one folded section at the end.
+  const open = (list) => groupTasks(list, nowMs());
+  const openCountOf = (x) => x.overdue.length + x.today.length + x.upcoming.length + x.none.length;
+  const dateSections = (x, prefix) => [
+    section(prefix + 'overdue', 'Overdue', x.overdue, 'overdue'), section(prefix + 'today', 'Today', x.today, 'today'),
+    section(prefix + 'upcoming', 'Upcoming', x.upcoming, 'upcoming'), section(prefix + 'none', 'No date', x.none, 'none'),
+  ];
+  const all = ownerTasks();
+  const personal = open(all.filter((t) => !isSharedTask(t)));
+  const shared = open(all.filter(isSharedTask));
+  const grouped = openCountOf(personal) > 0 && openCountOf(shared) > 0;
+  const blocks = grouped
+    ? [
+      h('h2', { class: 'group-head', id: 'group-personal' }, icon('user', 'sm'), 'Personal', h('span', { class: 'count' }, String(openCountOf(personal)))),
+      ...dateSections(personal, 'p-'),
+      h('h2', { class: 'group-head', id: 'group-shared' }, icon('users', 'sm'), 'Shared', h('span', { class: 'count' }, String(openCountOf(shared)))),
+      ...dateSections(shared, 's-'),
+    ]
+    : dateSections(g, '');
+  for (const s of [...blocks, section('done', 'Completed', g.done, 'done', true)]) if (s) box.append(s);
   if (sel) { const row = box.querySelector(`[data-id="${CSS.escape(sel)}"] .task`); if (row) row.classList.add('selected'); }
   if (S.ownerId !== null && canEditOwner(S.ownerId) && activeCount > 0 && !store.get('nudge.swipeHint') && !mqExpanded.matches) {
     box.append(h('p', { class: 'small muted center pad' }, 'Tip: swipe a task right to complete it, left to snooze.'));
