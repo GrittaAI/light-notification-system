@@ -716,3 +716,7 @@ label.private-row:has(.switch:disabled) { cursor: default; }
 .group-head .icon { color: var(--primary); }
 .group-head.sm { margin: 12px 0 0; padding: 0 4px 6px; font-size: 15px; line-height: 20px; }
 .day-groups .group-head.sm:first-child { margin-top: 4px; }
+/* app feel: no long-press menus or text selection outside text fields (copy/paste still work while typing) */
+body { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
+input, textarea, [contenteditable="true"] { -webkit-touch-callout: default; -webkit-user-select: text; user-select: text; }
+img, a { -webkit-user-drag: none; }

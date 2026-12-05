@@ -276,6 +276,12 @@ function deleteTask(id) {
 // ---------- task updates (posts with author and time, replies) ----------
 let lastTab = { id: null, tab: null }; // the tab last shown on the task page (kept while you stay on that task)
 let tabSwipeInstalled = false;
+// No browser menus on right-click or long-press (it is an app, not a web page), except in text fields: copy and paste work there.
+document.addEventListener('contextmenu', (ev) => {
+  const el = ev.target instanceof Element ? ev.target : null;
+  if (!(el && el.closest('input, textarea, [contenteditable="true"]'))) ev.preventDefault();
+});
+document.addEventListener('dragstart', (ev) => { if (ev.target instanceof HTMLImageElement || ev.target instanceof HTMLAnchorElement) ev.preventDefault(); });
 /** One listener for the whole screen (a short tab leaves empty space below it): swipes go to the open task page. */
 function installTabSwipe() {
   if (tabSwipeInstalled) return;
@@ -1282,12 +1288,13 @@ function newTaskSheet(opts) {
       who && h('p', { class: 'small muted' }, `${firstName(who.name)} will own it (their list and nudges) and get a WhatsApp. You stay on it to follow along.`));
   };
   drawAssign();
-  const micBtn = voiceSupported && h('button', { type: 'button', class: 'icon-btn tonal', id: 'nt-mic', 'aria-label': 'Say the task instead', title: 'Say it', onclick: () => voiceSheet() }, icon('mic'));
+  const micBtn = voiceSupported && h('button', { type: 'button', class: 'icon-btn tonal', id: 'nt-mic', 'aria-label': 'Say the task instead', title: 'Say it', onclick: () => voiceSheet({ dueIso: st.due ? st.due.iso : null }) }, icon('mic'));
   const pastWarn = voice && voice.past && st.due;
   content.append(...sheetHead(voice ? 'Check your task' : 'New task', ownerOf(S.ownerId) && S.ownerId !== myOwnerId() ? `In ${ownerOf(S.ownerId).name}’s list` : voice ? 'Fix anything, then tap Add task' : null, micBtn),
     h('div', { class: 'sheet-body' },
       voice && h('div', { class: 'voice-heard' }, icon(voice.source === 'ai' ? 'sparkles' : 'mic', 'sm'), h('span', {}, `“${voice.transcript}”`)),
       pastWarn && h('div', { class: 'callout warn', role: 'alert' }, icon('alert-triangle'), h('span', {}, 'That time has already passed. Pick another time below.')),
+      voice && voice.dayFromContext && st.due && h('div', { class: 'callout info' }, icon('calendar'), h('span', {}, `No date was said, so it is on ${fmtDateTime(Date.parse(st.due.iso), nowMs())}. Change it below if needed.`)),
       voice && !st.due && h('div', { class: 'callout info' }, icon('calendar'), h('span', {}, voice.source === 'fallback' ? 'I could not work out a date. Pick one below, or leave it without a date.' : 'No date was said. Pick one below, or leave it without a date.')),
       title,
       notesIn,
@@ -1415,7 +1422,9 @@ function voiceSheet(opts = {}) {
   const draft = (r, text, source) => {
     if (state === 'closed') return;
     state = 'closed';
-    newTaskSheet({ title: r.title || text, dueIso: r.dueIso, priority: r.priority, voice: { transcript: text, past: !!r.past, source } });
+    // no date said: the day this started from (a calendar day, or the date already picked in the New task sheet)
+    const dueIso = r.dueIso || opts.dueIso || null;
+    newTaskSheet({ title: r.title || text, dueIso, priority: r.priority, voice: { transcript: text, past: r.dueIso ? !!r.past : false, source, dayFromContext: !r.dueIso && !!opts.dueIso } });
   };
 
   /** Note mode: the server tidies the words (when the person's AI wording switch is on), then the person checks them. */
@@ -1804,7 +1813,8 @@ function buildShell() {
   view.content = h('main', { class: 'content', id: 'main', tabindex: '-1' });
   view.detail = h('aside', { class: 'detail', 'aria-label': 'Task details' });
   view.fab = h('div', { class: 'fab-stack' },
-    voiceSupported && h('button', { type: 'button', class: 'fab-mic', id: 'fab-mic', 'aria-label': 'Say a task', title: 'Say a task', onclick: () => voiceSheet() }, icon('mic')),
+    voiceSupported && h('button', { type: 'button', class: 'fab-mic', id: 'fab-mic', 'aria-label': 'Say a task', title: 'Say a task',
+      onclick: () => voiceSheet(S.homeView === 'calendar' && S.cal && S.cal.sel && S.cal.sel >= dayKey(nowMs()) ? { dueIso: dueForDay(S.cal.sel) } : {}) }, icon('mic')),
     h('button', { type: 'button', class: 'fab', id: 'fab-new', onclick: () => newTaskSheet() }, icon('plus'), h('span', {}, 'New task')));
 
   // navigation drawer (expanded layouts)
@@ -2022,7 +2032,7 @@ function renderCalendar(box) {
   const editable = canEditOwner(S.ownerId);
   const canAddHere = editable && S.cal.sel >= todayKey;
   // a picked day presets the time: today = 30 minutes from now, a later day = 9:00 AM
-  const addForDay = () => newTaskSheet({ dueIso: S.cal.sel === todayKey ? soonIso() : new Date(dayKeyStart(S.cal.sel) + 9 * 3_600_000).toISOString() });
+  const addForDay = () => newTaskSheet({ dueIso: dueForDay(S.cal.sel) });
   const undated = tasks.filter((t) => !t.deleted && !t.dueAt && t.status !== 'done').length;
   const dayTitle = S.cal.sel === todayKey ? `Today · ${fmtDayKey(S.cal.sel)}` : fmtDayKey(S.cal.sel);
   box.append(...[
@@ -2050,6 +2060,9 @@ function renderCalendar(box) {
   const sel = route().name === 'task' ? route().id : null;
   if (sel) { const row = box.querySelector(`[data-id="${CSS.escape(sel)}"] .task`); if (row) row.classList.add('selected'); }
 }
+
+/** The default due time for a calendar day: today = 30 minutes from now, a later day = 9:00 AM (IST). */
+const dueForDay = (key) => (key === dayKey(nowMs()) ? soonIso() : new Date(dayKeyStart(key) + 9 * 3_600_000).toISOString());
 
 /** Shared = shared with others, or someone else's task this person is on (vs Personal: only this list's owner). */
 const isSharedTask = (t) => (t.assignees || []).length > 0 || t.ownerPersonId !== S.ownerId;
