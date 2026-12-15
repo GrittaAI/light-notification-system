@@ -112,7 +112,7 @@ function consentPage(res: http.ServerResponse, r: AuthorizeRequest, user: Sessio
   page(res, 200, `Allow ${r.client.clientName}?`, `
 <div class="stack"><h2 class="center">Allow ${app} to use your Pushup Nudge?</h2>
 <p class="muted center">Signed in as <strong>${esc(user.name)}</strong> (${esc(user.email)})</p></div>
-<div class="callout info"><span>${app} will be able to see your tasks and the lists you have access to; create, change, complete, snooze and delete tasks; see and change your nudge settings; and send you WhatsApp messages and read your replies to them. It acts as you, with exactly your access.</span></div>
+<div class="callout info"><span>${app} will be able to see your tasks and the lists you have access to; create, change, complete, snooze and delete tasks; see and change your nudge settings; and send you WhatsApp messages and read your replies to them${user.role === 'member' ? '' : '. As an admin, you can also have it WhatsApp a team member for you and read their replies'}. It acts as you, with exactly your access.</span></div>
 <p class="small muted">After you allow, you go back to <strong>${esc(hostOf(r.redirectUri))}</strong>. You can disconnect it any time in My nudges.</p>
 <form method="post" action="/oauth/authorize" class="stack">${hidden}
 <button class="btn block big" type="submit" name="decision" value="allow">Allow</button>

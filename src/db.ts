@@ -305,7 +305,8 @@ CREATE TABLE IF NOT EXISTS assistant_messages (
   text          TEXT NOT NULL,
   expects_reply INTEGER NOT NULL DEFAULT 1,
   client_name   TEXT NOT NULL,
-  created_at    TEXT NOT NULL
+  created_at    TEXT NOT NULL,
+  sent_by       TEXT                      -- email of the signed-in person whose assistant sent it (NULL = older rows, sent to themselves)
 );
 CREATE INDEX IF NOT EXISTS idx_assistant_messages_person ON assistant_messages (person_id, created_at);
 CREATE TABLE IF NOT EXISTS whatsapp_inbox (
@@ -406,6 +407,9 @@ function addMissingColumns(db: DB): void {
     if (!hasColumn(db, 'admin_sessions', 'product')) {
       db.exec(`ALTER TABLE admin_sessions ADD COLUMN product TEXT NOT NULL DEFAULT 'reminders'`);
     }
+    // Who sent an assistant message: an admin can message any member and read the replies to their own conversations.
+    if (!hasColumn(db, 'assistant_messages', 'sent_by')) db.exec(`ALTER TABLE assistant_messages ADD COLUMN sent_by TEXT`);
+    db.exec(`CREATE INDEX IF NOT EXISTS idx_assistant_messages_sender ON assistant_messages (sent_by, created_at)`);
     if (!hasColumn(db, 'sent_reminders', 'status')) {
       db.exec(`ALTER TABLE sent_reminders ADD COLUMN status TEXT NOT NULL DEFAULT 'sent' CHECK (status IN ('sent', 'missed'))`);
     }
