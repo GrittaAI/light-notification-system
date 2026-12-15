@@ -563,7 +563,8 @@ export function createNudgeMcpServer(api: Api, user: SessionUser, opts: McpDeps)
       for (let i = 0; ; i++) {
         const rows = conversationRows(a.conversation_id);
         // a voice note still being transcribed is not a reply yet
-        if (rows.length && !rows.some((r) => r.kind === 'voice' && r.transcript_status === 'pending')) return ok({ replied: true, replies: rows.map(replyView) });
+        const stale = opts.now().getTime() - 5 * 60_000;
+        if (rows.length && !rows.some((r) => r.kind === 'voice' && r.transcript_status === 'pending' && Date.parse(r.received_at) > stale)) return ok({ replied: true, replies: rows.map(replyView) });
         if (i >= seconds || signal?.aborted) break;
         await new Promise<void>((resolve) => {
           const t = setTimeout(done, 1000);

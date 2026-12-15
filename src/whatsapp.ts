@@ -160,11 +160,9 @@ export function createWhatsApp(
       const base = new URL(env.WAHA_URL);
       let target: URL;
       try { target = new URL(mediaUrl); } catch { throw new Error('WAHA media url is invalid'); }
-      if (target.origin !== base.origin) {
-        // WAHA may report its public host; only its file route is rewritten to our own origin.
-        if (!target.pathname.startsWith('/api/files/')) throw new Error('WAHA media url has an unexpected origin');
-        target = new URL(`${target.pathname}${target.search}`, base);
-      }
+      // Only WAHA's file route is fetched (with the API key); WAHA may report its public host, so it is rewritten to our own origin.
+      if (!target.pathname.startsWith('/api/files/')) throw new Error('WAHA media url has an unexpected path');
+      if (target.origin !== base.origin) target = new URL(`${target.pathname}${target.search}`, base);
       if (target.pathname.includes('..')) throw new Error('WAHA media url is invalid');
       const res = await fetchImpl(target.toString(), { headers: { 'X-Api-Key': env.WAHA_API_KEY }, signal: AbortSignal.timeout(30_000), redirect: 'error' });
       if (!res.ok) throw new Error(`WAHA media download failed: HTTP ${res.status}`);

@@ -183,6 +183,20 @@ describe('webhook /hooks/waha', () => {
     expect(got.data.replies[0]).toMatchObject({ kind: 'voice', text: 'buy milk', transcript_status: 'done' });
   });
 
+  it('wait_for_reply stops waiting on a voice note stuck in transcription for over 5 minutes', async () => {
+    const s = await setup({ stt: true });
+    vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>(() => {})));
+    const a = await s.connect('ann@example.com');
+    const m = await s.tool(a, 'message_me', { text: 'hi' });
+    await s.hook(s.msg('919811111111@c.us', voice()));
+    expect(s.inbox()[0].transcript_status).toBe('pending');
+    const early = await s.tool(a, 'wait_for_reply', { conversation_id: m.data.conversation_id, timeout_seconds: 1 });
+    expect(early.data.replied).toBe(false);
+    s.t.advance(6 * 60_000);
+    const late = await s.tool(a, 'wait_for_reply', { conversation_id: m.data.conversation_id, timeout_seconds: 1 });
+    expect(late.data.replied).toBe(true);
+  });
+
   it('marks a failed transcription (after one retry), missing media and a missing STT key', async () => {
     const s = await setup({ stt: true });
     const f = vi.fn(async () => new Response('no', { status: 500 }));
@@ -335,7 +349,8 @@ describe('WhatsApp client additions', () => {
     await wa.downloadMedia('https://waha.public.example/api/files/default/a.oga', 100);
     expect(calls.map((c) => c.url)).toEqual(['http://waha:3000/api/files/default/a.oga', 'http://waha:3000/api/files/default/a.oga']);
     expect(calls[0]!.key).toBe('k');
-    await expect(wa.downloadMedia('https://evil.example/other', 100)).rejects.toThrow('unexpected origin');
+    await expect(wa.downloadMedia('https://evil.example/other', 100)).rejects.toThrow('unexpected path');
+    await expect(wa.downloadMedia('http://waha:3000/api/default/chats', 100)).rejects.toThrow('unexpected path');
     await expect(wa.downloadMedia('http://waha:3000/api/files/default/a.oga', 3)).rejects.toThrow('too large');
     expect(calls).toHaveLength(3);
   });

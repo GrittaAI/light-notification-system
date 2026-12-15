@@ -65,6 +65,8 @@ export function createAssistantHook(deps: AssistantHookDeps) {
   const doFetch: typeof fetch = deps.fetchImpl ?? ((input, init) => fetch(input, init));
   /** Transcriptions still running (so tests and shutdown can wait for them). */
   const running = new Set<Promise<void>>();
+  // A transcription cut off by a restart would stay 'pending' forever; nothing is running yet, so mark those failed.
+  db.prepare(`UPDATE whatsapp_inbox SET transcript_status = 'failed' WHERE transcript_status = 'pending'`).run();
 
   async function senderDigits(p: Record<string, unknown>): Promise<string | null> {
     const from = str(p.from);

@@ -170,3 +170,4 @@ Format: decision. Reason.
 - Voice notes are transcribed with an OpenAI-compatible STT API (Groq Whisper free tier by default), asynchronously after the webhook answers. No key = stored as "voice note, not transcribed".
 - No outbound voice notes or calls: WAHA cannot place calls, and the user chose not to pay for Twilio or WAHA Plus.
 - wait_for_reply blocks at most 50 s (MCP clients time out long tool calls); longer waits are the assistant's own scheduled check-ins with get_replies.
+- Review fixes: media is fetched only from WAHA's /api/files/ route (any origin is rewritten to WAHA_URL), so a payload cannot make us call other WAHA APIs with the key. Voice notes left 'pending' by a restart are marked failed at startup, and wait_for_reply ignores a pending voice note older than 5 minutes, so a lost transcription never blocks a conversation.
