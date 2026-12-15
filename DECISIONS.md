@@ -176,3 +176,4 @@ Format: decision. Reason.
 - A reply to the admin's message that does not quote it is matched the same way as before (the recipient's latest open question within 24 h), so a member's own assistant conversation and an admin's never mix: each reply belongs to exactly one conversation.
 - Limits: the 40 per 24 h and 5 s spacing stay per recipient (all senders together, so a member cannot be flooded); a new cap of 100 per 24 h per sender bounds what one admin connection (or a prompt-injected assistant) can send in all.
 - Existing connections of admins get message_person automatically (same OAuth scope); the consent page now says so for admins.
+- Review: message_person needs an exact name, email or id; a unique partial name fails and names the likely person (a WhatsApp message cannot be taken back). Reading replies (get_replies from) still accepts a partial name. The client name shown in WhatsApp is cut to 40 characters, since other people now see it.

@@ -363,6 +363,7 @@ describe('MCP message_person (admins message any active team member)', () => {
     expect(all.data.replies.map((r: any) => [r.from, r.text])).toEqual([['ann', 'yes, sending now']]);
     expect((await s.tool(ad, 'get_replies', { conversation_id: res.data.conversation_id })).data.replies).toHaveLength(1);
     expect((await s.tool(ad, 'get_replies', { from: 'bob' })).data.replies).toHaveLength(0);
+    expect((await s.tool(ad, 'get_replies', { from: 'an' })).data.replies).toHaveLength(1); // reading may use a partial name
     expect((await s.tool(ad, 'get_replies', { from: 'ann@example.com' })).data.replies).toHaveLength(1);
     // Ann sees her own reply; her reply is not marked as from someone else
     const a = await s.connect('ann@example.com');
@@ -409,6 +410,9 @@ describe('MCP message_person (admins message any active team member)', () => {
     expect(amb.data).toContain('ann@example.com');
     expect(s.sent).toHaveLength(0);
     expect((await s.tool(ad, 'message_person', { to: 'ANN', text: 'exact name wins' })).data.to_person_id).toBe(s.ann.id);
+    const partial = await s.tool(ad, 'message_person', { to: 'bo', text: 'x' }); // only bob matches, but not exactly
+    expect(partial.isError).toBe(true);
+    expect(partial.data).toContain('Did you mean bob');
     s.t.advance(6000);
     expect((await s.tool(ad, 'message_person', { to: 'ann@example.com', text: 'by email' })).isError).toBe(false);
     s.t.advance(6000);

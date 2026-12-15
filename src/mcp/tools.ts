@@ -511,7 +511,7 @@ export function createNudgeMcpServer(api: Api, user: SessionUser, opts: McpDeps)
       throw new ToolFail('Too fast: wait a few seconds between WhatsApp messages.');
     }
     const expects = expectsReply ?? true;
-    const name = opts.clientName?.trim() || 'Claude';
+    const name = opts.clientName?.trim().slice(0, 40) || 'Claude';
     // someone else's message says whose assistant sent it
     const from = to.id === user.personId ? `*${name}*` : `*${name}, for ${user.name}*`;
     const message = `🤖 ${from}\n${text}${expects ? '\n_Reply to this message (swipe right) to answer._' : ''}`;
@@ -535,8 +535,11 @@ export function createNudgeMcpServer(api: Api, user: SessionUser, opts: McpDeps)
   }
 
   interface Recipient { id: number; name: string; email: string; whatsapp: string | null }
-  /** An active person from "me", an id, an email, or a name (exact, else a unique partial match). */
-  function resolveRecipient(ref: string | number): Recipient {
+  /**
+   * An active person from "me", an id, an email, or a name (exact, else a unique partial match).
+   * With exact, a partial match is not enough (a message cannot be taken back): it fails and names the candidates.
+   */
+  function resolveRecipient(ref: string | number, exact = false): Recipient {
     const all = db.prepare(`SELECT id, name, email, whatsapp FROM people WHERE active = 1 ORDER BY name, id`).all() as Recipient[];
     const s = String(ref).trim();
     if (/^(me|my|myself)$/i.test(s)) {
@@ -555,8 +558,11 @@ export function createNudgeMcpServer(api: Api, user: SessionUser, opts: McpDeps)
       if (hit) return hit;
       throw new ToolFail(`No active team member with the email ${s}. Use list_people.`);
     }
-    const exact = all.filter((x) => x.name.toLowerCase() === lc);
-    const pool = exact.length ? exact : all.filter((x) => x.name.toLowerCase().includes(lc));
+    const same = all.filter((x) => x.name.toLowerCase() === lc);
+    const pool = same.length ? same : all.filter((x) => x.name.toLowerCase().includes(lc));
+    if (pool.length === 1 && exact && !same.length) {
+      throw new ToolFail(`No one is named exactly "${s}". Did you mean ${pool[0]!.name} (id ${pool[0]!.id}, ${pool[0]!.email})? Check with the user, then pass the id.`);
+    }
     if (pool.length === 1) return pool[0]!;
     if (pool.length > 1) {
       throw new ToolFail(`"${s}" matches several people: ${pool.map((x) => `${x.name} (id ${x.id}, ${x.email})`).join(', ')}. Ask the user which one they mean, then pass the id.`);
@@ -594,7 +600,7 @@ export function createNudgeMcpServer(api: Api, user: SessionUser, opts: McpDeps)
         expects_reply: z.boolean().optional().describe('Default true: the message asks the person to reply to it'),
       }),
     }, run(async (a: { to: string | number; text: string; expects_reply?: boolean }) => {
-      const to = resolveRecipient(a.to);
+      const to = resolveRecipient(a.to, true);
       if (!to.whatsapp) throw new ToolFail(`${to.name} has no WhatsApp number in Nudge yet, so they cannot get a WhatsApp message.`);
       return sendAssistantMessage({ id: to.id, name: to.name, whatsapp: to.whatsapp }, a.text, a.expects_reply);
     }));
