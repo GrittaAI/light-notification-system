@@ -174,11 +174,22 @@ reminders.grittaai.com {
     reverse_proxy 127.0.0.1:8081
 }
 nudge.grittaai.com {
+    respond /hooks/* 404
     reverse_proxy 127.0.0.1:8082
 }
 ```
 
+  `respond /hooks/* 404` keeps the WAHA webhook off the internet: WAHA reaches it over the compose network, so it need not be public.
+
   If Caddy itself runs in the same compose project, use `reverse_proxy nudge:8082` (the container's network alias). Set `TASKS_PUBLIC_URL=https://nudge.grittaai.com`, and `ADMIN_COOKIE_SECURE=true` / `ADMIN_TRUST_PROXY=true` as above (both products read them).
+
+#### WhatsApp messages from Claude
+
+Through the MCP connector, an AI assistant can send the signed-in person a short WhatsApp direct message (`message_me`, to their own number from My nudges only) and read their replies (`wait_for_reply`, `get_replies`). Replies can be text or voice notes; voice notes are transcribed to text. There is no outbound voice and no calling.
+
+- **Setup (opt-in).** To turn it on, set both `WAHA_HOOK_URL=http://nudge:8082/hooks/waha` and `WAHA_HOOK_HMAC_KEY` (`openssl rand -hex 32`) in `.env`. `docker-compose.yml` hands them to WAHA (event `message`; only audio media is downloaded) and the key to the nudge service, which then serves `POST /hooks/waha` and checks WAHA's HMAC signature (a webhook without a valid signature gets 401). Both unset = off: no webhook and replies are not received.
+- **Voice notes.** Set `STT_API_KEY` (default provider Groq, an OpenAI-compatible `/audio/transcriptions` API; `STT_BASE_URL` and `STT_MODEL` change provider and model). Without a key voice replies are shown with transcript status `unavailable`. The voice audio is sent to the STT provider for transcription.
+- **Privacy.** Only people the assistant messaged in the last 7 days have replies stored; other direct messages and group messages are ignored. Messages and replies are deleted after 30 days. Limits: 40 messages per person per 24 hours, 5 seconds apart.
 
 ## 6. Finding group IDs
 

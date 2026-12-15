@@ -15,6 +15,8 @@ import {
 } from '../http/common.js';
 import { createNudgeApi, type NudgeApiDeps } from './api.js';
 import { createMcpRoutes } from '../mcp/http.js';
+import { createAssistantHook } from '../assistant.js';
+import type { WhatsApp } from '../whatsapp.js';
 
 /** public/nudge relative to the project root (works from src/nudge and from dist/nudge). */
 export const DEFAULT_NUDGE_PUBLIC_DIR = fileURLToPath(new URL('../../public/nudge/', import.meta.url));
@@ -68,7 +70,10 @@ function withServiceWorker(publicDir: string): StaticFiles {
 }
 
 export interface NudgeServerDeps extends NudgeApiDeps, Pick<AuthDeps, 'verifyIdToken' | 'mailer' | 'appName'> {
-  env: NudgeApiDeps['env'] & AuthDeps['env'] & { TASKS_PUBLIC_URL?: string };
+  env: NudgeApiDeps['env'] & AuthDeps['env'] & {
+    TASKS_PUBLIC_URL?: string; WAHA_HOOK_HMAC_KEY?: string; STT_API_KEY?: string; STT_BASE_URL?: string; STT_MODEL?: string;
+  };
+  whatsapp?: NudgeApiDeps['whatsapp'] & Partial<Pick<WhatsApp, 'resolveLid' | 'downloadMedia'>>;
   publicDir?: string;
 }
 
@@ -80,8 +85,16 @@ export function createNudgeServer(deps: NudgeServerDeps): http.Server {
   const mcp = deps.env.TASKS_PUBLIC_URL
     ? createMcpRoutes({
       db: deps.db, publicUrl: deps.env.TASKS_PUBLIC_URL, superadminEmail: deps.env.SUPERADMIN_EMAIL, auth, api,
-      appName: deps.appName ?? 'Pushup Nudge', ...(deps.now && { now: deps.now }),
+      appName: deps.appName ?? 'Pushup Nudge', ...(deps.whatsapp && { whatsapp: deps.whatsapp }), ...(deps.now && { now: deps.now }),
     })
+    : undefined;
+  // WAHA's webhook for replies to the assistant's WhatsApp messages: only when the HMAC key is set.
+  const hook = deps.env.WAHA_HOOK_HMAC_KEY
+    ? createAssistantHook({ db: deps.db, whatsapp: deps.whatsapp ?? {}, env: deps.env, ...(deps.now && { now: deps.now }) })
+    : undefined;
+  const handleOther = hook || mcp
+    ? async (req: http.IncomingMessage, res: http.ServerResponse, url: URL) =>
+      (hook ? await hook(req, res, url) : false) || (mcp ? await mcp(req, res, url) : false)
     : undefined;
 
   return createServerShell({
@@ -90,7 +103,7 @@ export function createNudgeServer(deps: NudgeServerDeps): http.Server {
     csp: NUDGE_CSP,
     files: withServiceWorker(deps.publicDir ?? DEFAULT_NUDGE_PUBLIC_DIR),
     publicDir: deps.publicDir ?? DEFAULT_NUDGE_PUBLIC_DIR,
-    ...(mcp && { handleOther: mcp }),
+    ...(handleOther && { handleOther }),
     async handleApi(req, res, url) {
       checkCsrf(req);
       const segments = apiSegments(url);
