@@ -229,9 +229,8 @@ describe('computeDigests: message format', () => {
 
 function world(opts: { whatsapp?: string | null; target?: 'default' | 'group' | 'dm' } = {}) {
   const db = openDb(':memory:');
-  setTaskSettings(db, { schedule: 'due' });
+  setTaskSettings(db, { schedule: 'due', defaultGroupId: GROUP });
   const ann = createPerson(db, { email: 'ann@example.com', name: 'Ann', whatsapp: opts.whatsapp === undefined ? NUM : opts.whatsapp, notifyTarget: opts.target ?? 'default' });
-  db.prepare(`INSERT INTO settings (key, value, updated_at) VALUES ('tasks.default_group_id', ?, 't')`).run(JSON.stringify(GROUP));
   const sent: { to: string; text: string; mentions: string[]; at: string }[] = [];
   let failing = false;
   let clock = at(0);

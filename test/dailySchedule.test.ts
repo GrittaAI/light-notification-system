@@ -152,6 +152,16 @@ describe('group tasks follow the owner\'s schedule', () => {
     expect(computeGroupNudges(ist('12:00'), [sent], people, settings())).toHaveLength(0);
     expect(computeGroupNudges(ist('18:00'), [sent], people, settings())).toHaveLength(1);
   });
+
+  it('one message per group lists all the owner\'s tasks set to it', () => {
+    const people = new Map([[1, person()]]);
+    const a = task(ist('15:00'), { notifyTarget: 'group', notifyGroupId: OTHER, title: 'Later' });
+    const b = task(ist('11:00'), { notifyTarget: 'group', notifyGroupId: OTHER, title: 'Sooner' });
+    const out = computeGroupNudges(ist('09:00'), [a, b], people, settings());
+    expect(out).toHaveLength(1);
+    expect(out[0]).toMatchObject({ taskId: b.id, taskIds: [b.id, a.id], daily: true });
+    expect(out[0]!.message.split('\n')[0]).toBe(`*Start of day: 2 tasks for today* @${NUM}`);
+  });
 });
 
 describe('preview', () => {
@@ -239,6 +249,27 @@ describe('runTaskNudges on the default schedule', () => {
     await runTaskNudges(w.db, { whatsapp, warned: new Map() }, ist('09:01'));
     await runTaskNudges(w.db, { whatsapp, warned: new Map() }, ist('09:02'));
     expect(sent).toHaveLength(1);
+  });
+
+  it('when one of two chats fails, the retry sends only the chat that did not go out', async () => {
+    const w = world();
+    w.create('Team task', ist('11:00'));
+    const dm = w.create('Personal task', ist('12:00'));
+    w.db.prepare(`UPDATE tasks SET notify_target = 'dm' WHERE id = ?`).run(dm);
+    let failDm = true;
+    const sent: string[] = [];
+    const whatsapp = {
+      async sendGroupMessage(g: string) { sent.push(g); },
+      async sendDirectMessage(c: string) { if (failDm) throw new Error('down'); sent.push(c); },
+    };
+    await runTaskNudges(w.db, { whatsapp, warned: new Map() }, ist('09:00'));
+    expect(sent).toEqual([GROUP]);
+    expect(w.db.prepare(`SELECT last_daily_at FROM task_nudge_state`).get()).toEqual({ last_daily_at: null });
+    failDm = false;
+    await runTaskNudges(w.db, { whatsapp, warned: new Map() }, ist('09:01'));
+    await runTaskNudges(w.db, { whatsapp, warned: new Map() }, ist('09:02'));
+    expect(sent).toEqual([GROUP, `${NUM}@c.us`]);
+    expect(w.db.prepare(`SELECT last_daily_at FROM task_nudge_state`).get()).toEqual({ last_daily_at: ist('09:00').toISOString() });
   });
 });
 

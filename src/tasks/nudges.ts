@@ -195,7 +195,14 @@ export function computeDigests(
 // ---------- the daily schedule (start and end of day) ----------
 
 export type DailySlotKind = 'start' | 'end';
-export interface DailySlot { kind: DailySlotKind; at: Date; /** Next IST midnight after the slot: tasks due before it are listed. */ dayEnd: Date }
+export interface DailySlot {
+  kind: DailySlotKind;
+  at: Date;
+  /** Next IST midnight after the slot: tasks due before it are listed. */
+  dayEnd: Date;
+  /** The slot before this one: someone handled at or after it gets the full grace; anything older counts as never sent. */
+  prevAt: Date;
+}
 
 /** A slot is still sent this long after its time (restarts, short outages, quiet hours ending soon after). */
 export const DAILY_GRACE_MS = 2 * 3600_000;
@@ -213,20 +220,24 @@ function istMidnight(now: Date): number {
 /** The latest start- or end-of-day slot at or before `now` (today's or yesterday's), in Asia/Kolkata. */
 export function latestDailySlot(now: Date, times: TaskSettings['dailyTimes']): DailySlot {
   const today = istMidnight(now);
-  let best: DailySlot | null = null;
-  for (const day of [today - DAY_MS, today]) {
-    for (const kind of ['start', 'end'] as const) {
-      const at = day + toMinutes(times[kind]) * 60_000;
-      if (at <= now.getTime() && (!best || at > best.at.getTime())) best = { kind, at: new Date(at), dayEnd: new Date(day + DAY_MS) };
-    }
+  const slots: { kind: DailySlotKind; at: number; day: number }[] = [];
+  for (const day of [today - 2 * DAY_MS, today - DAY_MS, today]) {
+    for (const kind of ['start', 'end'] as const) slots.push({ kind, at: day + toMinutes(times[kind]) * 60_000, day });
   }
-  return best!;
+  // start < end, so the list is in time order; the latest at or before now always exists (yesterday's slots are past)
+  let i = slots.length - 1;
+  while (slots[i]!.at > now.getTime()) i--;
+  const s = slots[i]!;
+  return { kind: s.kind, at: new Date(s.at), dayEnd: new Date(s.day + DAY_MS), prevAt: new Date(slots[i - 1]!.at) };
 }
 
 /** Whether `slot` should be handled now, given when this person (or task) last had one. */
 export function dailySlotDue(now: Date, slot: DailySlot, lastAt: string | null | undefined): boolean {
-  if (lastAt && Date.parse(lastAt) >= slot.at.getTime()) return false;
-  return now.getTime() - slot.at.getTime() <= (lastAt ? DAILY_GRACE_MS : DAILY_FIRST_GRACE_MS);
+  const last = lastAt ? Date.parse(lastAt) : null;
+  if (last !== null && last >= slot.at.getTime()) return false;
+  // full grace only for someone whose previous slot was handled; a stale or missing record never sends a late one
+  const grace = last !== null && last >= slot.prevAt.getTime() ? DAILY_GRACE_MS : DAILY_FIRST_GRACE_MS;
+  return now.getTime() - slot.at.getTime() <= grace;
 }
 
 /** Listed in a daily digest: open, not deleted, dated, not snoozed now, and due before the end of the slot's day (overdue included). */
@@ -236,12 +247,13 @@ export function inDailyList(t: TaskRow, now: Date, slot: DailySlot): boolean {
   return t.snoozedUntil === null || Date.parse(t.snoozedUntil) <= now.getTime();
 }
 
-function buildDailyMessage(kind: DailySlotKind, tasks: TaskRow[], now: Date, who: string): string {
+function buildDailyMessage(kind: DailySlotKind | 'upcoming', tasks: TaskRow[], now: Date, who: string): string {
   const tag = who ? ` ${who}` : '';
   const n = tasks.length;
-  const head = kind === 'start'
-    ? `*Start of day: ${n} ${n === 1 ? 'task' : 'tasks'} for today*${tag}`
-    : `*End of day: ${n} ${n === 1 ? 'task' : 'tasks'} still pending*${tag}`;
+  const word = n === 1 ? 'task' : 'tasks';
+  const head = kind === 'start' ? `*Start of day: ${n} ${word} for today*${tag}`
+    : kind === 'end' ? `*End of day: ${n} ${word} still pending*${tag}`
+    : `*Coming up: ${n} ${word}*${tag}`;
   const lines = [head];
   tasks.slice(0, MAX_LISTED).forEach((t, i) => {
     lines.push('', n === 1 ? `*${shownTitle(t)}*` : `*${i + 1}. ${shownTitle(t)}*`, `_${dueLine(t.dueAt!, now)}_`);
@@ -279,7 +291,10 @@ export function computeDailyDigests(
     const slot = latestDailySlot(now, es.dailyTimes);
     if (!dailySlotDue(now, slot, nudgeStateByOwner.get(p.id)?.lastDailyAt)) continue;
     if (inQuietHours(now, es.quietHours)) continue;
-    const listed = (tasksByOwner.get(p.id) ?? []).filter((t) => inDailyList(t, now, slot)).sort(byDueThenCreated);
+    // a task already sent for this slot (the other chat of a split digest failed and is being retried) is not sent again
+    const listed = (tasksByOwner.get(p.id) ?? [])
+      .filter((t) => inDailyList(t, now, slot) && !(t.lastNotifiedAt && Date.parse(t.lastNotifiedAt) >= slot.at.getTime()))
+      .sort(byDueThenCreated);
     const slotAt = slot.at.toISOString();
     if (listed.length === 0) { out.emptySlots.push({ ownerId: p.id, slotAt }); continue; }
     const own = targetFor(p, settings);
@@ -315,8 +330,10 @@ export interface GroupNudge {
   taskId: string;
   ownerId: number;
   isNew: boolean;
-  /** Daily schedule: only last_notified_at is recorded (no "as tasks come due" alert state). */
+  /** Daily schedule: one message per owner and group listing all their due tasks; only last_notified_at is recorded. */
   daily?: boolean;
+  /** Daily schedule: every task in the message (taskId is the first). */
+  taskIds?: string[];
   target: DigestTarget;
   message: string;
 }
@@ -328,21 +345,19 @@ export interface GroupNudge {
  */
 export function computeGroupNudges(now: Date, tasks: readonly TaskRow[], peopleById: ReadonlyMap<number, PersonRow>, settings: DigestSettings): GroupNudge[] {
   const out: GroupNudge[] = [];
+  // daily owners: one message per owner and group at each start/end of day, listing all their tasks set to that group
+  const bundles = new Map<string, { ownerId: number; groupId: string; kind: DailySlotKind; tasks: TaskRow[] }>();
+  const numbersOf = (t: TaskRow) => [t.ownerPersonId, ...t.assignees].map((id) => peopleById.get(id)).filter((p) => p && p.active && p.whatsapp).map((p) => p!.whatsapp!);
   for (const t of tasks) {
     if (t.notifyTarget !== 'group' || !t.notifyGroupId) continue;
     const owner = peopleById.get(t.ownerPersonId);
     if (!owner || !owner.active) continue;
     const es = effectiveSettings(owner, settings);
     if (es.schedule === 'daily') {
-      // the group hears about the task at the owner's start and end of day, like a personal daily digest
       const slot = latestDailySlot(now, es.dailyTimes);
       if (!dailySlotDue(now, slot, t.lastNotifiedAt) || inQuietHours(now, es.quietHours) || !inDailyList(t, now, slot)) continue;
-      const numbers = [...new Set([t.ownerPersonId, ...t.assignees].map((id) => peopleById.get(id)).filter((p) => p && p.active && p.whatsapp).map((p) => p!.whatsapp!))];
-      out.push({
-        taskId: t.id, ownerId: t.ownerPersonId, isNew: false, daily: true,
-        target: { type: 'group', chatId: t.notifyGroupId, mentions: numbers },
-        message: buildDailyMessage(slot.kind, [t], now, numbers.map((n) => `@${n}`).join(' ')),
-      });
+      const key = `${t.ownerPersonId}|${t.notifyGroupId}`;
+      (bundles.get(key) ?? bundles.set(key, { ownerId: t.ownerPersonId, groupId: t.notifyGroupId, kind: slot.kind, tasks: [] }).get(key)!).tasks.push(t);
       continue;
     }
     if (inQuietHours(now, es.quietHours) || !isNudgeable(t, now, es.leadMinutes)) continue;
@@ -354,6 +369,15 @@ export function computeGroupNudges(now: Date, tasks: readonly TaskRow[], peopleB
       taskId: t.id, ownerId: t.ownerPersonId, isNew,
       target: { type: 'group', chatId: t.notifyGroupId, mentions: numbers },
       message: buildMessage([t], now, numbers.map((n) => `@${n}`).join(' ')),
+    });
+  }
+  for (const b of bundles.values()) {
+    const sorted = b.tasks.sort(byDueThenCreated);
+    const numbers = [...new Set(sorted.flatMap(numbersOf))];
+    out.push({
+      taskId: sorted[0]!.id, taskIds: sorted.map((t) => t.id), ownerId: b.ownerId, isNew: false, daily: true,
+      target: { type: 'group', chatId: b.groupId, mentions: numbers },
+      message: buildDailyMessage(b.kind, sorted, now, numbers.map((n) => `@${n}`).join(' ')),
     });
   }
   return out;
@@ -382,12 +406,15 @@ export function previewDigest(person: PersonRow, tasks: readonly TaskRow[], now:
   if (es.schedule === 'daily') {
     // the start- or end-of-day message: the end one once today's end of day has passed (or before today's start)
     const slot = latestDailySlot(now, es.dailyTimes);
-    const shown = { ...slot, dayEnd: new Date(istMidnight(now) + DAY_MS) };
+    const today = istMidnight(now);
+    const shown = { ...slot, dayEnd: new Date(today + DAY_MS) };
+    // before today's start of day the latest slot is yesterday's end: preview the morning message instead
+    const kind: DailySlotKind = slot.at.getTime() < today ? 'start' : slot.kind;
     const daily = tasks.filter((t) => inDailyList(t, now, shown)).sort(byDue);
-    if (daily.length > 0) return { ok: true, mode: 'due', target: resolved.target, message: buildDailyMessage(slot.kind, daily, now, resolved.who), taskIds: daily.map((t) => t.id) };
+    if (daily.length > 0) return { ok: true, mode: 'due', target: resolved.target, message: buildDailyMessage(kind, daily, now, resolved.who), taskIds: daily.map((t) => t.id) };
     const upcoming = tasks.filter((t) => t.status !== 'done' && t.deletedAt === null && t.dueAt !== null).sort(byDue);
     if (upcoming.length === 0) return { ok: false, reason: 'no_tasks' };
-    return { ok: true, mode: 'upcoming', target: resolved.target, message: buildDailyMessage('start', upcoming, now, resolved.who), taskIds: upcoming.map((t) => t.id) };
+    return { ok: true, mode: 'upcoming', target: resolved.target, message: buildDailyMessage('upcoming', upcoming, now, resolved.who), taskIds: upcoming.map((t) => t.id) };
   }
   const ahead = new Date(now.getTime() + settings.mergeAheadMinutes * 60_000);
   let mode: PreviewMode = 'due';
@@ -505,6 +532,7 @@ export async function runTaskNudges(db: DB, deps: NudgeDeps, now: Date = new Dat
     }
 
     const nowIso = now.toISOString();
+    const dailyFailed = new Set<number>(); // owners with a daily chat that did not go out this run
     for (const d of digests) {
       const nextIso = new Date(now.getTime() + d.repeatMinutes * 60_000).toISOString();
       try {
@@ -514,6 +542,7 @@ export async function runTaskNudges(db: DB, deps: NudgeDeps, now: Date = new Dat
         result.failed++;
         result.ok = false;
         log.error('task digest send failed; will retry next run', { ownerId: d.ownerId, tasks: d.taskIds.length, err });
+        if (d.slotAt) dailyFailed.add(d.ownerId);
         continue;
       }
       try {
@@ -526,11 +555,12 @@ export async function runTaskNudges(db: DB, deps: NudgeDeps, now: Date = new Dat
           const notifiedShared = db.prepare(`UPDATE task_assignees SET last_notified_at = ? WHERE task_id = ? AND person_id = ?`);
           for (const id of d.taskIds) { notified.run(nowIso, id, d.ownerId); notifiedShared.run(nowIso, id, d.ownerId); }
           if (d.slotAt) {
-            // daily schedule: the slot is handled; the "as tasks come due" timer is left alone
+            // daily schedule: last_daily_at is written once every chat of this slot went out (below); the
+            // "as tasks come due" timer is left alone
             db.prepare(
-              `INSERT INTO task_nudge_state (owner_person_id, last_digest_at, last_daily_at) VALUES (?, ?, ?)
-               ON CONFLICT(owner_person_id) DO UPDATE SET last_digest_at = excluded.last_digest_at, last_daily_at = excluded.last_daily_at`,
-            ).run(d.ownerId, nowIso, d.slotAt);
+              `INSERT INTO task_nudge_state (owner_person_id, last_digest_at) VALUES (?, ?)
+               ON CONFLICT(owner_person_id) DO UPDATE SET last_digest_at = excluded.last_digest_at`,
+            ).run(d.ownerId, nowIso);
           } else {
             db.prepare(
               `INSERT INTO task_nudge_state (owner_person_id, next_digest_at, last_digest_at) VALUES (?, ?, ?)
@@ -547,6 +577,20 @@ export async function runTaskNudges(db: DB, deps: NudgeDeps, now: Date = new Dat
         result.failed++;
         result.ok = false;
         log.error('task digest sent but state write failed', { ownerId: d.ownerId, err });
+        if (d.slotAt) dailyFailed.add(d.ownerId);
+      }
+    }
+    // a daily slot is handled once all its chats went out; otherwise the next run retries only the unsent tasks
+    // (tasks already sent for the slot carry last_notified_at >= the slot and are left out)
+    for (const d of digests) {
+      if (!d.slotAt || dailyFailed.has(d.ownerId)) continue;
+      try {
+        db.prepare(
+          `INSERT INTO task_nudge_state (owner_person_id, last_daily_at) VALUES (?, ?)
+           ON CONFLICT(owner_person_id) DO UPDATE SET last_daily_at = excluded.last_daily_at`,
+        ).run(d.ownerId, d.slotAt);
+      } catch (err) {
+        log.error('recording a daily slot failed', { ownerId: d.ownerId, err });
       }
     }
     // tasks announced in a group: one message per task, tagging everyone on it (nobody gets these personally)
@@ -567,10 +611,11 @@ export async function runTaskNudges(db: DB, deps: NudgeDeps, now: Date = new Dat
       }
       try {
         db.transaction(() => {
-          if (g.daily) db.prepare(`UPDATE tasks SET last_notified_at = ? WHERE id = ?`).run(nowIso, g.taskId);
+          const ids = g.taskIds ?? [g.taskId];
+          if (g.daily) for (const id of ids) db.prepare(`UPDATE tasks SET last_notified_at = ? WHERE id = ?`).run(nowIso, id);
           else db.prepare(`UPDATE tasks SET first_alert_sent_at = COALESCE(first_alert_sent_at, ?), last_notified_at = ? WHERE id = ?`).run(nowIso, nowIso, g.taskId);
           db.prepare(`INSERT INTO task_digests (owner_person_id, sent_at, target, task_ids) VALUES (?, ?, ?, ?)`)
-            .run(g.ownerId, nowIso, g.target.chatId, JSON.stringify([g.taskId]));
+            .run(g.ownerId, nowIso, g.target.chatId, JSON.stringify(ids));
         })();
         result.sent++;
         log.info('group task nudge sent', { taskId: g.taskId, tagged: g.target.mentions.length });

@@ -53,7 +53,7 @@ function parseQuiet(raw: string | null | undefined): QuietHours | null {
   } catch { return null; }
 }
 
-export /** A stored daily-times override, or null when unset or unreadable (the team default then applies). */
+/** A stored daily-times override, or null when unset or unreadable (the team default then applies). */
 function parseDaily(raw: string | null | undefined): DailyTimes | null {
   if (!raw) return null;
   try {

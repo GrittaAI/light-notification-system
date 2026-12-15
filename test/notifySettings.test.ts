@@ -46,7 +46,7 @@ describe('personal notification settings API', () => {
     } });
     expect(put.status).toBe(200);
     expect(put.json.prefs).toEqual({ whatsapp: '919822222222', notifyTarget: 'group', notifyGroupId: OTHER, leadMinutes: 30, repeatMinutes: 15,
-      quietHours: { enabled: true, start: '22:00', end: '08:00' }, voiceTidy: true });
+      quietHours: { enabled: true, start: '22:00', end: '08:00' }, voiceTidy: true, nudgeSchedule: null, dailyTimes: null });
     // back to the team default
     const reset = await t.request('PUT', '/api/app/notify-settings', { cookie: annC, body: { leadMinutes: null, repeatMinutes: null, quietHours: null, notifyTarget: 'default' } });
     expect(reset.json.prefs).toMatchObject({ leadMinutes: null, repeatMinutes: null, quietHours: null, notifyTarget: 'default', notifyGroupId: null, whatsapp: '919822222222' });

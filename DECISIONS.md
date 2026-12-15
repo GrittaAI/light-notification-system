@@ -188,4 +188,6 @@ Format: decision. Reason.
 - Daily digests do not set first_alert_sent_at, so a person who switches back to "when due" is alerted at once instead of silently waiting for a repeat timer.
 - Tasks announced in a group follow the owner's schedule too, so "only twice a day" also holds for group announcements.
 - "Added you", "assigned you" and task-update messages still go right away: they are about someone's action, not reminders.
-- Known edge, accepted: when one daily digest is split into two chats (tasks set to Personal), a failure of one chat is not retried once the other is sent (no duplicate is preferred over a late one).
+- A slot counts as handled (last_daily_at) only once every chat of it went out. When a digest is split into two chats (tasks set to Personal) and one fails, the next run retries only that chat: tasks already sent for the slot have last_notified_at at or after it and are left out, so nobody gets a duplicate.
+- A slot is also "due" again if the last one sent was before the slot before it (a missed slot), so a missed end of day does not stretch the late window for the next start of day.
+- Group announcements on the daily schedule are bundled: one message per owner and group listing all their tasks set to that group, not one per task.
