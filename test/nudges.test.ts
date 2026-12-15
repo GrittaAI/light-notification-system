@@ -14,11 +14,11 @@ const at = (min: number) => new Date(BASE + min * MIN);
 const GROUP = '120363000000000001@g.us';
 const NUM = '919876543210';
 
-const settings = (o: Partial<TaskSettings> & { appName?: string } = {}) => ({ ...DEFAULT_TASK_SETTINGS, defaultGroupId: GROUP, ...o });
+const settings = (o: Partial<TaskSettings> & { appName?: string } = {}) => ({ ...DEFAULT_TASK_SETTINGS, schedule: 'due' as const, defaultGroupId: GROUP, ...o });
 
 const person = (o: Partial<PersonRow> = {}): PersonRow => ({
   id: 1, email: 'ann@example.com', name: 'Ann', whatsapp: NUM, role: 'member', active: true, notifyTarget: 'default',
-  notifyGroupId: null, leadMinutes: null, repeatMinutes: null, quietHours: null, createdAt: 't', updatedAt: 't', ...o,
+  notifyGroupId: null, leadMinutes: null, repeatMinutes: null, quietHours: null, nudgeSchedule: null, dailyTimes: null, voiceTidy: true, avatarAt: null, createdAt: 't', updatedAt: 't', ...o,
 });
 
 const task = (o: Partial<TaskRow> = {}): TaskRow => ({
@@ -229,6 +229,7 @@ describe('computeDigests: message format', () => {
 
 function world(opts: { whatsapp?: string | null; target?: 'default' | 'group' | 'dm' } = {}) {
   const db = openDb(':memory:');
+  setTaskSettings(db, { schedule: 'due' });
   const ann = createPerson(db, { email: 'ann@example.com', name: 'Ann', whatsapp: opts.whatsapp === undefined ? NUM : opts.whatsapp, notifyTarget: opts.target ?? 'default' });
   db.prepare(`INSERT INTO settings (key, value, updated_at) VALUES ('tasks.default_group_id', ?, 't')`).run(JSON.stringify(GROUP));
   const sent: { to: string; text: string; mentions: string[]; at: string }[] = [];
@@ -267,7 +268,7 @@ describe('runTaskNudges', () => {
     expect(w.sent[0]).toMatchObject({ to: GROUP, mentions: [NUM] });
     expect(col(w.db, id, 'first_alert_sent_at')).toBe(at(0).toISOString());
     expect(col(w.db, id, 'last_notified_at')).toBe(at(0).toISOString());
-    expect(state(w.db)).toEqual([{ owner_person_id: w.ann.id, next_digest_at: at(10).toISOString(), last_digest_at: at(0).toISOString() }]);
+    expect(state(w.db)).toEqual([{ owner_person_id: w.ann.id, next_digest_at: at(10).toISOString(), last_digest_at: at(0).toISOString(), last_daily_at: null }]);
     expect(w.db.prepare(`SELECT owner_person_id, sent_at, target, task_ids FROM task_digests`).all())
       .toEqual([{ owner_person_id: w.ann.id, sent_at: at(0).toISOString(), target: GROUP, task_ids: JSON.stringify([id]) }]);
   });
