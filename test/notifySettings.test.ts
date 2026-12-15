@@ -46,7 +46,7 @@ describe('personal notification settings API', () => {
     } });
     expect(put.status).toBe(200);
     expect(put.json.prefs).toEqual({ whatsapp: '919822222222', notifyTarget: 'group', notifyGroupId: OTHER, leadMinutes: 30, repeatMinutes: 15,
-      quietHours: { enabled: true, start: '22:00', end: '08:00' }, voiceTidy: true });
+      quietHours: { enabled: true, start: '22:00', end: '08:00' }, voiceTidy: true, nudgeSchedule: null, dailyTimes: null });
     // back to the team default
     const reset = await t.request('PUT', '/api/app/notify-settings', { cookie: annC, body: { leadMinutes: null, repeatMinutes: null, quietHours: null, notifyTarget: 'default' } });
     expect(reset.json.prefs).toMatchObject({ leadMinutes: null, repeatMinutes: null, quietHours: null, notifyTarget: 'default', notifyGroupId: null, whatsapp: '919822222222' });
@@ -116,10 +116,10 @@ describe('personal notification settings API', () => {
 describe('nudge engine with personal settings', () => {
   const BASE = Date.parse('2026-11-16T06:00:00.000Z'); // 11:30 IST
   const at = (m: number) => new Date(BASE + m * MIN);
-  const settings = { ...DEFAULT_TASK_SETTINGS, defaultGroupId: GROUP, mergeAheadMinutes: 0 };
+  const settings = { ...DEFAULT_TASK_SETTINGS, schedule: 'due' as const, defaultGroupId: GROUP, mergeAheadMinutes: 0 };
   const person = (id: number, o: Partial<PersonRow> = {}): PersonRow => ({
     id, email: `p${id}@example.com`, name: `P${id}`, whatsapp: `9198000000${id}0`, role: 'member', active: true, notifyTarget: 'default',
-    notifyGroupId: null, leadMinutes: null, repeatMinutes: null, quietHours: null, createdAt: 't', updatedAt: 't', ...o,
+    notifyGroupId: null, leadMinutes: null, repeatMinutes: null, quietHours: null, nudgeSchedule: null, dailyTimes: null, voiceTidy: true, avatarAt: null, createdAt: 't', updatedAt: 't', ...o,
   });
   const task = (owner: number, dueMin: number): TaskRow => ({
     id: uuid(), ownerPersonId: owner, title: 'T', notes: '', status: 'todo', priority: 'medium', dueAt: at(dueMin).toISOString(),
@@ -147,7 +147,7 @@ describe('nudge engine with personal settings', () => {
 
   it('schedules the next digest with each person\'s own repeat interval', async () => {
     const db = openDb(':memory:');
-    setTaskSettings(db, { defaultGroupId: GROUP, repeatMinutes: 15 });
+    setTaskSettings(db, { schedule: 'due', defaultGroupId: GROUP, repeatMinutes: 15 });
     const a = createPerson(db, { email: 'a@example.com', name: 'A', whatsapp: '919800000001' });
     const b = createPerson(db, { email: 'b@example.com', name: 'B', whatsapp: '919800000002' });
     db.prepare(`UPDATE people SET repeat_minutes = 5 WHERE id = ?`).run(a.id);

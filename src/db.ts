@@ -97,6 +97,8 @@ CREATE TABLE IF NOT EXISTS people (
   lead_minutes    INTEGER,                -- personal nudge timing; NULL = the team default (tasks.* settings)
   repeat_minutes  INTEGER,
   quiet_hours     TEXT,                   -- JSON {enabled,start,end}; NULL = the team default
+  nudge_schedule  TEXT,                   -- 'daily' (start and end of day) | 'due' (as tasks come due); NULL = the team default
+  daily_times     TEXT,                   -- JSON {start,end} HH:MM IST for the daily schedule; NULL = the team default
   voice_tidy      INTEGER NOT NULL DEFAULT 1, -- 1: the AI also corrects the wording of voice tasks
   avatar          BLOB,                   -- profile picture, compressed on the device (WebP/JPEG, <= 64 KB)
   avatar_type     TEXT,
@@ -294,7 +296,8 @@ CREATE TABLE IF NOT EXISTS task_digests (
 CREATE TABLE IF NOT EXISTS task_nudge_state (
   owner_person_id INTEGER PRIMARY KEY,
   next_digest_at  TEXT,
-  last_digest_at  TEXT
+  last_digest_at  TEXT,
+  last_daily_at   TEXT                    -- the daily-schedule slot (start/end of day, UTC) last handled
 );
 
 -- Assistant (MCP) WhatsApp conversations: what the assistant sent a person, and their replies.
@@ -382,6 +385,10 @@ function addMissingColumns(db: DB): void {
     if (!hasColumn(db, 'people', 'lead_minutes')) db.exec(`ALTER TABLE people ADD COLUMN lead_minutes INTEGER`);
     if (!hasColumn(db, 'people', 'repeat_minutes')) db.exec(`ALTER TABLE people ADD COLUMN repeat_minutes INTEGER`);
     if (!hasColumn(db, 'people', 'quiet_hours')) db.exec(`ALTER TABLE people ADD COLUMN quiet_hours TEXT`);
+    // Twice-a-day schedule (NULL = team default; the team default is 'daily' at 09:00 and 18:00 IST).
+    if (!hasColumn(db, 'people', 'nudge_schedule')) db.exec(`ALTER TABLE people ADD COLUMN nudge_schedule TEXT`);
+    if (!hasColumn(db, 'people', 'daily_times')) db.exec(`ALTER TABLE people ADD COLUMN daily_times TEXT`);
+    if (!hasColumn(db, 'task_nudge_state', 'last_daily_at')) db.exec(`ALTER TABLE task_nudge_state ADD COLUMN last_daily_at TEXT`);
     if (!hasColumn(db, 'people', 'voice_tidy')) db.exec(`ALTER TABLE people ADD COLUMN voice_tidy INTEGER NOT NULL DEFAULT 1`);
     if (!hasColumn(db, 'people', 'avatar')) db.exec(`ALTER TABLE people ADD COLUMN avatar BLOB`);
     if (!hasColumn(db, 'people', 'avatar_type')) db.exec(`ALTER TABLE people ADD COLUMN avatar_type TEXT`);

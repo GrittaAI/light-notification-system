@@ -4,6 +4,7 @@ import { afterEach, expect } from 'vitest';
 import { createNudgeServer } from '../../src/nudge/server.js';
 import { type DB, openDb } from '../../src/db.js';
 import { createPerson } from '../../src/people.js';
+import { setTaskSettings } from '../../src/tasks/settings.js';
 
 export const SUPER = 'boss@example.com';
 export const PASSWORD = 'correct-horse-battery';
@@ -16,8 +17,10 @@ afterEach(() => { for (const s of servers.splice(0)) { s.close(); s.closeAllConn
 
 export interface Mail { to: string; subject: string; text: string }
 
-export async function setupNudge(opts: { db?: DB; env?: Record<string, unknown>; mailer?: boolean; publicDir?: string; whatsapp?: any; voiceLlm?: any } = {}) {
+export async function setupNudge(opts: { db?: DB; env?: Record<string, unknown>; mailer?: boolean; publicDir?: string; whatsapp?: any; voiceLlm?: any; schedule?: 'daily' | 'due' } = {}) {
   const db = opts.db ?? openDb(':memory:');
+  // Most tests exercise the "as tasks come due" engine; the twice-a-day default has its own tests (schedule: 'daily').
+  setTaskSettings(db, { schedule: opts.schedule ?? 'due' });
   let nowMs = T0;
   const mails: Mail[] = [];
   const env = {

@@ -426,7 +426,8 @@ export function createNudgeMcpServer(api: Api, user: SessionUser, opts: McpDeps)
 
   server.registerTool('get_nudge_settings', {
     title: 'My nudge settings',
-    description: 'Where your WhatsApp nudges go and their timing (lead time before due, repeat interval, quiet hours); null = the team default.',
+    description: 'Where your WhatsApp nudges go and when: the schedule (daily = one message at the start and one at the end of the day, '
+      + 'the default; due = a nudge as each task comes due, then repeating), the daily times, lead time, repeat interval and quiet hours; null = the team default.',
     annotations: { readOnlyHint: true },
   }, run(async () => call('GET', '/api/app/notify-settings')));
 
@@ -442,6 +443,10 @@ export function createNudgeMcpServer(api: Api, user: SessionUser, opts: McpDeps)
       repeat_minutes: z.number().int().min(5).max(1440).nullable().optional().describe('Repeat while still pending'),
       quiet_hours: z.object({ enabled: z.boolean(), start: z.string().regex(/^\d{2}:\d{2}$/), end: z.string().regex(/^\d{2}:\d{2}$/) }).nullable().optional()
         .describe('IST, HH:MM 24-hour; may cross midnight'),
+      schedule: z.enum(['daily', 'due']).nullable().optional()
+        .describe('daily: one message at the start and one at the end of the day; due: a nudge as each task comes due, then repeating'),
+      daily_times: z.object({ start: z.string().regex(/^\d{2}:\d{2}$/), end: z.string().regex(/^\d{2}:\d{2}$/) }).nullable().optional()
+        .describe('Start and end of day for the daily schedule, IST HH:MM 24-hour, start before end'),
     }),
   }, run(async (a) => call('PUT', '/api/app/notify-settings', {
     ...(a.whatsapp !== undefined && { whatsapp: a.whatsapp }),
@@ -450,6 +455,8 @@ export function createNudgeMcpServer(api: Api, user: SessionUser, opts: McpDeps)
     ...(a.lead_minutes !== undefined && { leadMinutes: a.lead_minutes }),
     ...(a.repeat_minutes !== undefined && { repeatMinutes: a.repeat_minutes }),
     ...(a.quiet_hours !== undefined && { quietHours: a.quiet_hours }),
+    ...(a.schedule !== undefined && { nudgeSchedule: a.schedule }),
+    ...(a.daily_times !== undefined && { dailyTimes: a.daily_times }),
   })));
 
   server.registerTool('list_whatsapp_groups', {

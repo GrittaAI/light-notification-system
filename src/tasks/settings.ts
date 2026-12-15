@@ -5,7 +5,13 @@ import type { DB } from '../db.js';
 import { parseOrThrow } from '../store-errors.js';
 
 export interface QuietHours { enabled: boolean; start: string; end: string }
+/** 'daily': two digests a day, at the start and end of the day (IST). 'due': a nudge as each task comes due, repeating. */
+export type NudgeSchedule = 'daily' | 'due';
+/** The two daily digest times, HH:MM in Asia/Kolkata; start is before end. */
+export interface DailyTimes { start: string; end: string }
 export interface TaskSettings {
+  schedule: NudgeSchedule;
+  dailyTimes: DailyTimes;
   leadMinutes: number;
   repeatMinutes: number;
   /** A digest that is due anyway also pulls in tasks that become nudgeable within this many minutes (0 = off). */
@@ -15,6 +21,8 @@ export interface TaskSettings {
 }
 
 export const DEFAULT_TASK_SETTINGS: TaskSettings = {
+  schedule: 'daily',
+  dailyTimes: { start: '09:00', end: '18:00' },
   leadMinutes: 10,
   repeatMinutes: 10,
   mergeAheadMinutes: 5,
@@ -23,6 +31,8 @@ export const DEFAULT_TASK_SETTINGS: TaskSettings = {
 };
 
 const KEYS = {
+  schedule: 'tasks.schedule',
+  dailyTimes: 'tasks.daily_times',
   leadMinutes: 'tasks.lead_minutes',
   repeatMinutes: 'tasks.repeat_minutes',
   mergeAheadMinutes: 'tasks.merge_ahead_minutes',
@@ -40,7 +50,15 @@ export const quietHoursSchema = () => z
   .object({ enabled: z.boolean({ error: 'Turn quiet hours on or off' }), start: hhmm, end: hhmm })
   .refine((q) => !q.enabled || q.start !== q.end, 'Start and end times must be different');
 
+export const scheduleSchema = () => z.enum(['daily', 'due'], { error: 'Choose twice a day or as tasks come due' });
+
+export const dailyTimesSchema = () => z
+  .object({ start: hhmm, end: hhmm }, { error: 'Choose a start and an end of day' })
+  .refine((d) => d.start < d.end, { message: 'Start of day must be before end of day', path: ['end'] });
+
 export const taskSettingsSchema = z.object({
+  schedule: scheduleSchema(),
+  dailyTimes: dailyTimesSchema(),
   leadMinutes: minutes(1, 1440),
   repeatMinutes: minutes(5, 1440),
   mergeAheadMinutes: minutes(0, 15),
@@ -55,6 +73,8 @@ export function getTaskSettings(db: DB): TaskSettings {
     try { raw[r.key] = JSON.parse(r.value); } catch { /* ignore a corrupt value: its default applies */ }
   }
   const candidate = {
+    schedule: raw[KEYS.schedule] ?? DEFAULT_TASK_SETTINGS.schedule,
+    dailyTimes: raw[KEYS.dailyTimes] ?? DEFAULT_TASK_SETTINGS.dailyTimes,
     leadMinutes: raw[KEYS.leadMinutes] ?? DEFAULT_TASK_SETTINGS.leadMinutes,
     repeatMinutes: raw[KEYS.repeatMinutes] ?? DEFAULT_TASK_SETTINGS.repeatMinutes,
     mergeAheadMinutes: raw[KEYS.mergeAheadMinutes] ?? DEFAULT_TASK_SETTINGS.mergeAheadMinutes,

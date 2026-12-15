@@ -177,3 +177,17 @@ Format: decision. Reason.
 - Limits: the 40 per 24 h and 5 s spacing stay per recipient (all senders together, so a member cannot be flooded); a new cap of 100 per 24 h per sender bounds what one admin connection (or a prompt-injected assistant) can send in all.
 - Existing connections of admins get message_person automatically (same OAuth scope); the consent page now says so for admins.
 - Review: message_person needs an exact name, email or id; a unique partial name fails and names the likely person (a WhatsApp message cannot be taken back). Reading replies (get_replies from) still accepts a partial name. The client name shown in WhatsApp is cut to 40 characters, since other people now see it.
+
+## Twice-a-day nudges by default (Dec 15 2026)
+- Monirul asked that by default everyone gets only two notifications a day, one at the start and one at the end of the day, and can change it later. New setting "schedule": 'daily' (default) or 'due' (the old per-task nudges), team-wide and per person (NULL = team default).
+- Default times 09:00 and 18:00 IST (9:00 matches the app's default due time for "another day"; 18:00 is a usual end of the working day). The owner changes the team times; each person can set their own.
+- Existing people: nobody had a schedule before, so everyone follows the new team default and moves to twice a day. Their own lead/repeat settings are kept and apply again if they choose "when due".
+- A daily digest lists overdue tasks and tasks due today (IST), not tomorrow's; an empty slot sends nothing and is recorded as handled, so a task added at 10:00 does not get a late "start of day" (it shows in the end-of-day message if still open).
+- A slot is sent up to 2 h late (restarts, quiet hours ending), but only 15 min late for someone never sent one, so deploying at 7 PM never sends a stale end-of-day.
+- Quiet hours still apply on the daily schedule (conservative: no messages at night).
+- Daily digests do not set first_alert_sent_at, so a person who switches back to "when due" is alerted at once instead of silently waiting for a repeat timer.
+- Tasks announced in a group follow the owner's schedule too, so "only twice a day" also holds for group announcements.
+- "Added you", "assigned you" and task-update messages still go right away: they are about someone's action, not reminders.
+- A slot counts as handled (last_daily_at) only once every chat of it went out. When a digest is split into two chats (tasks set to Personal) and one fails, the next run retries only that chat: tasks already sent for the slot have last_notified_at at or after it and are left out, so nobody gets a duplicate.
+- A slot is also "due" again if the last one sent was before the slot before it (a missed slot), so a missed end of day does not stretch the late window for the next start of day.
+- Group announcements on the daily schedule are bundled: one message per owner and group listing all their tasks set to that group, not one per task.

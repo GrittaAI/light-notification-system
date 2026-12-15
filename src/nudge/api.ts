@@ -353,8 +353,12 @@ export function createNudgeApi(deps: NudgeApiDeps) {
       prefs: {
         whatsapp: p.whatsapp, notifyTarget: p.notifyTarget, notifyGroupId: p.notifyGroupId,
         leadMinutes: p.leadMinutes, repeatMinutes: p.repeatMinutes, quietHours: p.quietHours, voiceTidy: p.voiceTidy,
+        nudgeSchedule: p.nudgeSchedule, dailyTimes: p.dailyTimes,
       },
-      team: { leadMinutes: team.leadMinutes, repeatMinutes: team.repeatMinutes, quietHours: team.quietHours, mergeAheadMinutes: team.mergeAheadMinutes, defaultGroupId: team.defaultGroupId },
+      team: {
+        schedule: team.schedule, dailyTimes: team.dailyTimes,
+        leadMinutes: team.leadMinutes, repeatMinutes: team.repeatMinutes, quietHours: team.quietHours, mergeAheadMinutes: team.mergeAheadMinutes, defaultGroupId: team.defaultGroupId,
+      },
     });
   }
 
@@ -377,6 +381,7 @@ export function createNudgeApi(deps: NudgeApiDeps) {
     addAudit(db, user.email, 'person_notify_update', {
       id: p.id, email: p.email, notifyTarget: after.notifyTarget, whatsappSet: !!after.whatsapp,
       leadMinutes: after.leadMinutes, repeatMinutes: after.repeatMinutes, quietHours: after.quietHours, voiceTidy: after.voiceTidy,
+      nudgeSchedule: after.nudgeSchedule, dailyTimes: after.dailyTimes,
     });
     return notifyView(user, after);
   }

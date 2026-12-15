@@ -457,10 +457,20 @@ const hhmm12 = (v) => {
 };
 
 /** The plain-English summary of the settings (shown live while editing). */
+const validTime = (v) => typeof v === 'string' && /^\d\d:\d\d$/.test(v);
+
+/** "9:00 AM and 6:00 PM" for the daily schedule's two times. */
+const dailyPair = (d) => (d && validTime(d.start) && validTime(d.end) ? `${hhmm12(d.start)} and ${hhmm12(d.end)}` : 'the start and end of the day');
+
 export function previewText(s) {
-  const lead = Number(s.leadMinutes), rep = Number(s.repeatMinutes), merge = Number(s.mergeAheadMinutes);
-  let text = `First nudge ${lead} min before the due time, then every ${rep} min until done.`;
-  text += merge > 0 ? ` Tasks due within ${merge} min are grouped.` : ' Tasks are never grouped ahead of time.';
+  let text;
+  if (s.schedule === 'daily') {
+    text = `Two messages a day, at ${dailyPair(s.dailyTimes)} IST, listing what is due today and anything overdue.`;
+  } else {
+    const lead = Number(s.leadMinutes), rep = Number(s.repeatMinutes), merge = Number(s.mergeAheadMinutes);
+    text = `First nudge ${lead} min before the due time, then every ${rep} min until done.`;
+    text += merge > 0 ? ` Tasks due within ${merge} min are grouped.` : ' Tasks are never grouped ahead of time.';
+  }
   if (s.quietHours.enabled && /^\d\d:\d\d$/.test(s.quietHours.start) && /^\d\d:\d\d$/.test(s.quietHours.end)) {
     text += ` Quiet hours: no nudges from ${hhmm12(s.quietHours.start)} to ${hhmm12(s.quietHours.end)} IST.`;
   }
@@ -479,7 +489,7 @@ async function renderNotifications(ctx) {
   const [cur, people] = await Promise.all([api('GET', '/api/task-settings'), api('GET', '/api/people')]);
   await loadGroups(ctx, false);
   let saved = JSON.stringify(cur);
-  const st = { ...cur, quietHours: { ...cur.quietHours } };
+  const st = { ...cur, quietHours: { ...cur.quietHours }, dailyTimes: { ...cur.dailyTimes } };
   let errors = {};
   let testPerson = (people.find((p) => p.active && p.id === ctx.S.me.personId) || people.find((p) => p.active) || {}).id;
   const preview = h('span', { id: 'settings-preview', 'aria-live': 'polite' });
@@ -525,6 +535,14 @@ async function renderNotifications(ctx) {
       input.value = qh[key];
       return h('label', { class: 'setting time-row', for: 'q-' + key }, h('span', { class: 'icon-chip' }, icon(ic, 'sm')), h('span', { class: 'li-body' }, h('span', { class: 'li-head' }, label)), input);
     };
+    const dTime = (key, label, ic) => {
+      const input = h('input', { id: 'd-' + key, class: 'input time-input', type: 'time', 'aria-label': `${label} (IST)`, disabled: ro, oninput: (ev) => { st.dailyTimes[key] = ev.target.value; upd(); } });
+      input.value = st.dailyTimes[key];
+      return h('label', { class: 'setting time-row', for: 'd-' + key }, h('span', { class: 'icon-chip' }, icon(ic, 'sm')), h('span', { class: 'li-body' }, h('span', { class: 'li-head' }, label)), input);
+    };
+    const schedSeg = h('div', { class: 'seg', id: 's-schedule', role: 'radiogroup', 'aria-label': 'When nudges go' },
+      [['daily', 'Twice a day'], ['due', 'When due']].map(([v, l]) => h('button', { type: 'button', role: 'radio', 'aria-checked': String(st.schedule === v), disabled: ro,
+        onclick: () => { st.schedule = v; draw(); } }, l)));
     const gName = st.defaultGroupId ? (groupName(st.defaultGroupId) || st.defaultGroupId) : null;
     const testBox = h('div', { class: 'stack' });
     const drawTest = () => fill(testBox,
@@ -534,8 +552,8 @@ async function renderNotifications(ctx) {
     fill(body, 
       h('div', { class: 'callout info' }, icon('bell-ring'), h('span', {}, h('strong', {}, 'Team defaults. '), preview)),
       h('p', { class: 'small muted' }, ro
-        ? 'Only the owner can change team defaults. Everyone can set their own timing, quiet hours and where nudges go in My nudges.'
-        : 'These apply to anyone who has not set their own timing or quiet hours in My nudges.'),
+        ? 'Only the owner can change team defaults. Everyone can set their own schedule, timing, quiet hours and where nudges go in My nudges.'
+        : 'These apply to anyone who has not set their own schedule, timing or quiet hours in My nudges.'),
       h('div', {}, cardTitle(ctx, 'send', 'Delivery'),
         h('div', { class: 'card' },
           h('button', { type: 'button', class: 'setting list-item clickable', id: 'default-group', disabled: ro, onclick: groupSheet },
@@ -543,8 +561,16 @@ async function renderNotifications(ctx) {
             h('span', { class: 'li-body' }, h('span', { class: 'li-head' }, 'Team group'),
               h('span', { class: 'li-sub' }, gName || 'Not set: people on "Team group" get no nudges'), errors.defaultGroupId && h('span', { class: 'error-text' }, errors.defaultGroupId)),
             gName ? icon('chevron-right', 'sm') : h('span', { class: 'pill warn' }, 'Set up')))),
+      h('div', {}, cardTitle(ctx, 'calendar', 'Schedule'),
+        h('div', { class: 'card' },
+          h('div', { class: 'setting' }, h('span', { class: 'li-body' }, h('span', { class: 'li-head' }, 'When nudges go'),
+            h('span', { class: 'li-sub' }, st.schedule === 'daily' ? 'One message at the start and one at the end of the day' : 'A nudge as each task comes due, repeating until done')), schedSeg),
+          st.schedule === 'daily' && dTime('start', 'Start of day (IST)', 'sunrise'),
+          st.schedule === 'daily' && dTime('end', 'End of day (IST)', 'moon'),
+          errors.dailyTimes && h('p', { class: 'error-text card-pad' }, errors.dailyTimes))),
       h('div', {}, cardTitle(ctx, 'timer', 'Timing'),
         h('div', { class: 'card' },
+          st.schedule === 'daily' && h('p', { class: 'muted card-pad' }, 'For anyone who picks "When due" in My nudges.'),
           stepper('leadMinutes', 'First nudge', 'Before the due time', 'bell'),
           stepper('repeatMinutes', 'Then repeat every', 'Until the task is done or snoozed', 'refresh-cw'),
           stepper('mergeAheadMinutes', 'Group tasks due within', 'Added to a nudge that goes out anyway', 'layers'))),
@@ -570,7 +596,7 @@ async function renderNotifications(ctx) {
     saveBtn.disabled = true;
     try {
       const next = await api('PUT', '/api/task-settings', st);
-      Object.assign(st, next, { quietHours: { ...next.quietHours } });
+      Object.assign(st, next, { quietHours: { ...next.quietHours }, dailyTimes: { ...next.dailyTimes } });
       saved = JSON.stringify(st);
       ctx.toast('Settings saved');
     } catch (e) {
@@ -732,6 +758,7 @@ export async function renderNudgeSettingsPage(ctx, mount, personId) {
     discardBtn.hidden = !dirty;
     dirtyText.textContent = dirty ? 'Unsaved changes' : 'All changes saved';
   };
+  const teamSchedule = team.schedule === 'due' ? 'as tasks come due' : `twice a day (${dailyPair(team.dailyTimes)} IST)`;
   const teamQuiet = team.quietHours.enabled ? `${hhmm12(team.quietHours.start)} to ${hhmm12(team.quietHours.end)} IST` : 'off';
 
   const timingRow = (key, label, ic) => {
@@ -799,6 +826,20 @@ export async function renderNudgeSettingsPage(ctx, mount, personId) {
         onclick: () => { st.quietHours = v ? { ...team.quietHours } : null; draw(); } }, l)));
     const groupBtn = h('button', { type: 'button', class: 'input picker-field', id: 'n-group', disabled: ro, onclick: groupSheet },
       icon('message-circle', 'sm'), h('span', { class: 'pf-text' }, st.notifyGroupId ? (groupName(st.notifyGroupId) || st.notifyGroupId) : 'Choose a group…'), icon('chevron-down', 'sm'));
+    const schedule = st.nudgeSchedule || team.schedule;
+    const schedSeg = h('div', { class: 'seg', id: 'n-schedule', role: 'radiogroup', 'aria-label': 'When nudges go' },
+      [[null, 'Team default'], ['daily', 'Twice a day'], ['due', 'When due']].map(([v, l]) => h('button', { type: 'button', role: 'radio', 'aria-checked': String(st.nudgeSchedule === v), disabled: ro,
+        onclick: () => { st.nudgeSchedule = v; draw(); } }, l)));
+    const dCustom = st.dailyTimes !== null;
+    const d = st.dailyTimes || team.dailyTimes;
+    const dSeg = h('div', { class: 'seg', id: 'nd-mode', role: 'radiogroup', 'aria-label': 'Start and end of day' },
+      [[false, 'Team default'], [true, 'My own']].map(([v, l]) => h('button', { type: 'button', role: 'radio', 'aria-checked': String(dCustom === v), disabled: ro,
+        onclick: () => { st.dailyTimes = v ? { ...team.dailyTimes } : null; draw(); } }, l)));
+    const dTime = (k, label, ic) => {
+      const input = h('input', { id: 'nd-' + k, class: 'input time-input', type: 'time', disabled: ro, 'aria-label': label, oninput: (ev) => { st.dailyTimes = { ...st.dailyTimes, [k]: ev.target.value }; upd(); } });
+      input.value = d[k];
+      return h('label', { class: 'setting time-row', for: 'nd-' + k }, h('span', { class: 'icon-chip' }, icon(ic, 'sm')), h('span', { class: 'li-body' }, h('span', { class: 'li-head' }, label)), input);
+    };
     const canPhoto = self || S.me.role === 'superadmin';
     const photoRow = () => {
       const fileIn = h('input', { type: 'file', accept: 'image/*', id: 'n-photo-file', class: 'sr-only', 'aria-label': 'Choose a profile picture' });
@@ -831,7 +872,7 @@ export async function renderNudgeSettingsPage(ctx, mount, personId) {
     const tidyToggle = h('input', { id: 'n-tidy', class: 'switch', type: 'checkbox', role: 'switch', 'aria-label': 'AI corrects the wording of voice tasks', disabled: ro,
       onchange: (ev) => { st.voiceTidy = ev.target.checked; draw(); } });
     tidyToggle.checked = st.voiceTidy !== false;
-    const canReset = !ro && (st.leadMinutes !== null || st.repeatMinutes !== null || st.quietHours !== null);
+    const canReset = !ro && (st.leadMinutes !== null || st.repeatMinutes !== null || st.quietHours !== null || st.nudgeSchedule !== null || st.dailyTimes !== null);
     fill(body,
       h('div', { class: 'row' },
         !self && h('a', { class: 'icon-btn', href: '#/admin/people', 'aria-label': 'Back to people' }, icon('arrow-left')),
@@ -847,7 +888,17 @@ export async function renderNudgeSettingsPage(ctx, mount, personId) {
             st.notifyTarget === 'group' && groupBtn,
             targetHelp && h('p', { class: 'small muted' }, targetHelp),
             errors.notifyGroupId && h('p', { class: 'error-text', role: 'alert' }, errors.notifyGroupId)))),
-      h('div', {}, cardTitle(ctx, 'timer', 'Timing'),
+      h('div', {}, cardTitle(ctx, 'calendar', 'Schedule'),
+        h('div', { class: 'card' },
+          h('div', { class: 'setting' }, h('span', { class: 'li-body' }, h('span', { class: 'li-head' }, 'When nudges go'),
+            h('span', { class: 'li-sub' }, st.nudgeSchedule === null ? `Team default: ${teamSchedule}`
+              : schedule === 'daily' ? 'One message at the start and one at the end of the day' : 'A nudge as each task comes due, repeating until done')), schedSeg),
+          schedule === 'daily' && h('div', { class: 'setting' }, h('span', { class: 'li-body' }, h('span', { class: 'li-sub' }, dCustom ? 'Your own start and end of day' : `Team default: ${dailyPair(team.dailyTimes)} IST`)), dSeg),
+          schedule === 'daily' && dCustom && dTime('start', 'Start of day (IST)', 'sunrise'),
+          schedule === 'daily' && dCustom && dTime('end', 'End of day (IST)', 'moon'),
+          errors.dailyTimes && h('p', { class: 'error-text card-pad' }, errors.dailyTimes),
+          errors.nudgeSchedule && h('p', { class: 'error-text card-pad' }, errors.nudgeSchedule))),
+      schedule === 'due' && h('div', {}, cardTitle(ctx, 'timer', 'Timing'),
         h('div', { class: 'card' },
           timingRow('leadMinutes', 'First nudge', 'bell'),
           timingRow('repeatMinutes', 'Then repeat every', 'refresh-cw'))),
@@ -860,7 +911,7 @@ export async function renderNudgeSettingsPage(ctx, mount, personId) {
           qCustom && q.enabled && time('start', 'Starts (IST)', 'moon'),
           qCustom && q.enabled && time('end', 'Ends (IST)', 'sunrise'),
           errors.quietHours && h('p', { class: 'error-text card-pad' }, errors.quietHours))),
-      canReset && h('div', { class: 'row' }, h('button', { type: 'button', class: 'btn text', id: 'n-reset', onclick: () => { st.leadMinutes = null; st.repeatMinutes = null; st.quietHours = null; draw(); } }, icon('rotate-ccw'), 'Reset timing to team defaults')),
+      canReset && h('div', { class: 'row' }, h('button', { type: 'button', class: 'btn text', id: 'n-reset', onclick: () => { st.leadMinutes = null; st.repeatMinutes = null; st.quietHours = null; st.nudgeSchedule = null; st.dailyTimes = null; draw(); } }, icon('rotate-ccw'), 'Reset to team defaults')),
       h('div', {}, cardTitle(ctx, 'mic', 'Voice tasks'),
         h('div', { class: 'card' },
           h('label', { class: 'setting', for: 'n-tidy' }, h('span', { class: 'icon-chip' }, icon('sparkles', 'sm')),
