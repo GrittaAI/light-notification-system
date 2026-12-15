@@ -119,6 +119,11 @@ export const envSchema = z
   LLM_API_KEY: optionalString,
   LLM_BASE_URL: z.string().trim().url().default('https://integrate.api.nvidia.com/v1'),
   LLM_MODEL: z.string().trim().min(1).default('nvidia/nemotron-3.5-lightning-30b-a3b'),
+  // Assistant WhatsApp replies: WAHA's webhook HMAC key (route /hooks/waha exists only when set) and the speech-to-text API for voice notes.
+  WAHA_HOOK_HMAC_KEY: optionalString.refine((v) => v === undefined || v.length >= 16, 'must be at least 16 characters'),
+  STT_API_KEY: optionalString,
+  STT_BASE_URL: z.string().trim().url().default('https://api.groq.com/openai/v1'),
+  STT_MODEL: z.string().trim().min(1).default('whisper-large-v3-turbo'),
   TASKS_PUBLIC_URL: optionalString
     .refine((v) => v === undefined || /^https?:\/\/[^\s/]+/i.test(v.trim()), 'must be an http(s) URL')
     .transform((v) => v?.trim().replace(/\/+$/, '')),

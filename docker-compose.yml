@@ -22,6 +22,13 @@ services:
       # Bring sessions back after a container restart (no QR re-scan).
       WAHA_WORKER_RESTART_SESSIONS: "True"
       WHATSAPP_RESTART_ALL_SESSIONS: "True"
+      # Replies to the AI assistant's WhatsApp messages (opt-in): set both WAHA_HOOK_URL
+      # (http://nudge:8082/hooks/waha) and WAHA_HOOK_HMAC_KEY in .env; both unset = webhook off. Without the key
+      # the nudge service has no /hooks/waha route. Only audio (voice notes) is downloaded for events.
+      WHATSAPP_HOOK_URL: ${WAHA_HOOK_URL:-}
+      WAHA_EVENTS_DOWNLOAD_MEDIA_MIMETYPES: audio/*
+      WHATSAPP_HOOK_EVENTS: message
+      WHATSAPP_HOOK_HMAC_KEY: ${WAHA_HOOK_HMAC_KEY:-}
     volumes:
       - waha-sessions:/app/.sessions
     logging:
@@ -78,6 +85,11 @@ services:
       # Listens on all interfaces inside the container; published on host localhost only below.
       TASKS_PORT: "8082"
       TASKS_HOST: 0.0.0.0
+      # Webhook signing key (shared with WAHA above) and the speech-to-text settings for voice replies.
+      WAHA_HOOK_HMAC_KEY: ${WAHA_HOOK_HMAC_KEY:-}
+      STT_API_KEY: ${STT_API_KEY:-}
+      STT_BASE_URL: ${STT_BASE_URL:-https://api.groq.com/openai/v1}
+      STT_MODEL: ${STT_MODEL:-whisper-large-v3-turbo}
     ports:
       - "127.0.0.1:${TASKS_PORT:-8082}:8082"
     volumes:

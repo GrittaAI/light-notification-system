@@ -2,10 +2,14 @@
 // Every tool calls the same Nudge API code as the app, as the signed-in person, so access rules (lists, grants,
 // shared and private tasks, superadmin-only settings) and the WhatsApp nudge engine behave exactly as in the app.
 
+import { randomUUID } from 'node:crypto';
 import { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import { HttpError, type SessionUser } from '../admin/auth.js';
+import type { DB } from '../db.js';
+import { addAudit } from '../store.js';
 import { StoreError } from '../store-errors.js';
+import type { WhatsApp } from '../whatsapp.js';
 import type { createNudgeApi } from '../nudge/api.js';
 import { repeatLabel, type RepeatRule } from '../tasks/repeat.js';
 
@@ -65,11 +69,27 @@ function toRule(r: z.infer<typeof REPEAT>): RepeatRule {
 const ok = (data: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(data, null, 1) }] });
 const err = (message: string) => ({ content: [{ type: 'text' as const, text: message }], isError: true });
 
-export function createNudgeMcpServer(api: Api, user: SessionUser, opts: { appName: string; publicUrl: string; now: () => Date }): McpServer {
+const DAY_MS = 24 * 3600_000;
+const MESSAGES_PER_DAY = 40;
+const MIN_SEND_GAP_MS = 5000;
+/** People with a message_me send in progress (two at once could pass the rate check together). */
+const sending = new Set<number>();
+
+export interface McpDeps {
+  appName: string; publicUrl: string; now: () => Date;
+  db: DB;
+  whatsapp?: Pick<WhatsApp, 'sendDirectMessage'>;
+  /** The connected app's name (Claude, ChatGPT...) shown on WhatsApp messages. */
+  clientName?: string;
+}
+
+export function createNudgeMcpServer(api: Api, user: SessionUser, opts: McpDeps): McpServer {
+  const { db } = opts;
   const server = new McpServer({ name: 'pushup-nudge', title: opts.appName, version: '1.0.0' }, {
     instructions: `${opts.appName} is the team's task list with WhatsApp nudges. Tools act as ${user.name} (${user.email}, ${user.role}) with exactly their access. `
       + 'Times are India time (IST, UTC+05:30): pass due times as ISO 8601 (without an offset they are read as IST) and show them to the user in IST. '
-      + 'A task with a due time gets WhatsApp nudges automatically before it is due. Use list_people to find people for sharing or for another person\'s list.',
+      + 'A task with a due time gets WhatsApp nudges automatically before it is due. Use list_people to find people for sharing or for another person\'s list. '
+      + 'Use message_me to send the signed-in person a short WhatsApp message when they are away and something needs their attention; keep it brief, and fetch their replies (text or transcribed voice notes) with wait_for_reply or get_replies.',
   });
 
   // ----- calling the Nudge API as this person -----
@@ -443,6 +463,118 @@ export function createNudgeMcpServer(api: Api, user: SessionUser, opts: { appNam
     title: 'Send a test nudge',
     description: 'Sends that preview to WhatsApp now, marked as a test (does not change any task). Ask the user before sending.',
   }, run(async () => call('POST', '/api/app/nudge-preview/send', {})));
+
+  // ----- WhatsApp messages from the assistant to the signed-in person -----
+
+  interface InboxRow { id: number; conversation_id: string | null; kind: string; body: string; transcript: string | null; transcript_status: string; received_at: string }
+  const replyView = (r: InboxRow) => ({
+    id: r.id, at: fmtIst(r.received_at), kind: r.kind, text: r.kind === 'voice' ? r.transcript : r.body,
+    ...(r.kind === 'voice' && { transcript_status: r.transcript_status }), conversation_id: r.conversation_id,
+  });
+  const ownConversation = (id: string) => {
+    if (user.personId === null || !db.prepare(`SELECT 1 FROM assistant_messages WHERE id = ? AND person_id = ?`).get(id, user.personId)) {
+      throw new ToolFail('Conversation not found.');
+    }
+  };
+  const conversationRows = (id: string) => db.prepare(
+    `SELECT id, conversation_id, kind, body, transcript, transcript_status, received_at FROM whatsapp_inbox
+     WHERE person_id = ? AND conversation_id = ? ORDER BY received_at, id`,
+  ).all(user.personId, id) as InboxRow[];
+
+  server.registerTool('message_me', {
+    title: 'Message me on WhatsApp',
+    description: 'Sends the signed-in person a WhatsApp direct message (to their own number only). Use it when they are away and something needs their attention. Keep it short. '
+      + 'Replies (text or voice notes) come back through wait_for_reply or get_replies with the returned conversation_id. At most 40 messages a day, 5 seconds apart.',
+    inputSchema: z.object({
+      text: z.string().min(1).max(2000),
+      expects_reply: z.boolean().optional().describe('Default true: the message asks the person to reply to it'),
+    }),
+  }, run(async (a: { text: string; expects_reply?: boolean }) => {
+    if (user.personId === null) throw new ToolFail('Add your WhatsApp number in My nudges first');
+    const person = db.prepare(`SELECT whatsapp FROM people WHERE id = ? AND active = 1`).get(user.personId) as { whatsapp: string | null } | undefined;
+    if (!person?.whatsapp) throw new ToolFail('Add your WhatsApp number in My nudges first');
+    if (!opts.whatsapp) throw new ToolFail('WhatsApp is not configured on this server.');
+    const now = opts.now();
+    const day = db.prepare(`SELECT COUNT(*) AS n, MAX(created_at) AS last FROM assistant_messages WHERE person_id = ? AND created_at >= ?`)
+      .get(user.personId, new Date(now.getTime() - DAY_MS).toISOString()) as { n: number; last: string | null };
+    if (day.n >= MESSAGES_PER_DAY) throw new ToolFail(`Limit reached: at most ${MESSAGES_PER_DAY} WhatsApp messages in 24 hours. Try again later.`);
+    if (sending.has(user.personId) || (day.last && now.getTime() - Date.parse(day.last) < MIN_SEND_GAP_MS)) {
+      throw new ToolFail('Too fast: wait a few seconds between WhatsApp messages.');
+    }
+    const expects = a.expects_reply ?? true;
+    const name = opts.clientName?.trim() || 'Claude';
+    const message = `🤖 *${name}*\n${a.text}${expects ? '\n_Reply to this message (swipe right) to answer._' : ''}`;
+    sending.add(user.personId);
+    let waId: string | null;
+    try {
+      waId = (await opts.whatsapp.sendDirectMessage(`${person.whatsapp}@c.us`, message)) ?? null;
+    } catch {
+      throw new ToolFail('The WhatsApp message could not be sent. Try again later.');
+    } finally {
+      sending.delete(user.personId);
+    }
+    const id = randomUUID();
+    const sentAt = opts.now().toISOString();
+    db.transaction(() => {
+      db.prepare(`INSERT INTO assistant_messages (id, person_id, wa_message_id, text, expects_reply, client_name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+        .run(id, user.personId, waId, a.text, expects ? 1 : 0, name, sentAt);
+      addAudit(db, user.email, 'assistant_message', { conversation_id: id });
+    })();
+    return { conversation_id: id, sent_at: fmtIst(sentAt) };
+  }));
+
+  server.registerTool('get_replies', {
+    title: 'Get WhatsApp replies',
+    description: 'The signed-in person\'s WhatsApp replies to your messages (text, and voice notes transcribed to text), oldest first. '
+      + 'Pass conversation_id (from message_me) for one conversation, or since (ISO 8601, IST when no offset; default the last 24 hours).',
+    inputSchema: z.object({
+      conversation_id: z.string().optional(),
+      since: z.string().optional(),
+      limit: z.number().int().min(1).max(50).optional().describe('Default 20'),
+    }),
+    annotations: { readOnlyHint: true },
+  }, run(async (a: { conversation_id?: string; since?: string; limit?: number }) => {
+    if (user.personId === null) return { replies: [] };
+    const limit = a.limit ?? 20;
+    let rows: InboxRow[];
+    if (a.conversation_id) {
+      ownConversation(a.conversation_id);
+      rows = conversationRows(a.conversation_id).slice(0, limit);
+    } else {
+      const since = a.since ? parseDue(a.since) : new Date(opts.now().getTime() - DAY_MS).toISOString();
+      rows = db.prepare(
+        `SELECT id, conversation_id, kind, body, transcript, transcript_status, received_at FROM whatsapp_inbox
+         WHERE person_id = ? AND received_at > ? ORDER BY received_at, id LIMIT ?`,
+      ).all(user.personId, since, limit) as InboxRow[];
+    }
+    return { replies: rows.map(replyView) };
+  }));
+
+  server.registerTool('wait_for_reply', {
+    title: 'Wait for a WhatsApp reply',
+    description: 'Waits (up to timeout_seconds, default 45) for the person\'s reply to a message_me conversation, then returns it. If none arrives, call again or use get_replies later.',
+    inputSchema: z.object({ conversation_id: z.string(), timeout_seconds: z.number().int().min(1).max(50).optional() }),
+    annotations: { readOnlyHint: true },
+  }, async (a: { conversation_id: string; timeout_seconds?: number }, ctx?: { mcpReq?: { signal?: AbortSignal } }) => {
+    try {
+      ownConversation(a.conversation_id);
+      const signal = ctx?.mcpReq?.signal;
+      const seconds = a.timeout_seconds ?? 45;
+      for (let i = 0; ; i++) {
+        const rows = conversationRows(a.conversation_id);
+        // a voice note still being transcribed is not a reply yet
+        const stale = opts.now().getTime() - 5 * 60_000;
+        if (rows.length && !rows.some((r) => r.kind === 'voice' && r.transcript_status === 'pending' && Date.parse(r.received_at) > stale)) return ok({ replied: true, replies: rows.map(replyView) });
+        if (i >= seconds || signal?.aborted) break;
+        await new Promise<void>((resolve) => {
+          const t = setTimeout(done, 1000);
+          function done() { clearTimeout(t); signal?.removeEventListener('abort', done); resolve(); }
+          signal?.addEventListener('abort', done, { once: true });
+        });
+      }
+      return ok({ replied: false, hint: 'No reply yet. Check again later with get_replies.' });
+    } catch (e) { if (e instanceof ToolFail) return err(e.message); throw e; }
+  });
 
   return server;
 }

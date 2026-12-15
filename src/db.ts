@@ -297,6 +297,32 @@ CREATE TABLE IF NOT EXISTS task_nudge_state (
   last_digest_at  TEXT
 );
 
+-- Assistant (MCP) WhatsApp conversations: what the assistant sent a person, and their replies.
+CREATE TABLE IF NOT EXISTS assistant_messages (
+  id            TEXT PRIMARY KEY,         -- UUID, the conversation_id
+  person_id     INTEGER NOT NULL,
+  wa_message_id TEXT,
+  text          TEXT NOT NULL,
+  expects_reply INTEGER NOT NULL DEFAULT 1,
+  client_name   TEXT NOT NULL,
+  created_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_assistant_messages_person ON assistant_messages (person_id, created_at);
+CREATE TABLE IF NOT EXISTS whatsapp_inbox (
+  id                INTEGER PRIMARY KEY,
+  wa_message_id     TEXT NOT NULL UNIQUE,
+  person_id         INTEGER NOT NULL,
+  conversation_id   TEXT,
+  kind              TEXT NOT NULL CHECK (kind IN ('text', 'voice', 'other')),
+  body              TEXT NOT NULL DEFAULT '',
+  transcript        TEXT,
+  transcript_status TEXT NOT NULL DEFAULT 'none' CHECK (transcript_status IN ('none', 'pending', 'done', 'failed', 'unavailable')),
+  reply_to_wa_id    TEXT,
+  received_at       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_whatsapp_inbox_person ON whatsapp_inbox (person_id, received_at);
+CREATE INDEX IF NOT EXISTS idx_whatsapp_inbox_conv ON whatsapp_inbox (conversation_id);
+
 CREATE TABLE IF NOT EXISTS audit_log (
   id      INTEGER PRIMARY KEY,
   at      TEXT NOT NULL,

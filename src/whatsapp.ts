@@ -33,7 +33,11 @@ export interface WhatsApp extends WhatsAppAdmin {
    * Sends a direct message to one chat id (e.g. "919876543210@c.us"), no mentions. Used by Nudge.
    * Same timeout and error shape as sendGroupMessage; the API key never appears in errors.
    */
-  sendDirectMessage(chatId: string, text: string): Promise<void>;
+  sendDirectMessage(chatId: string, text: string): Promise<string | null>;
+  /** Phone digits for a "...@lid" id (WAHA Lids API); null when unknown. Throws on other errors. */
+  resolveLid(lid: string): Promise<string | null>;
+  /** Downloads a media file WAHA reported (only from WAHA's own origin, see createWhatsApp); throws when larger than maxBytes. */
+  downloadMedia(url: string, maxBytes: number): Promise<{ data: Buffer; type: string }>;
   /** Live WAHA session status, e.g. "WORKING", "SCAN_QR_CODE", "STARTING", "FAILED", "STOPPED". Throws on error. */
   getSessionStatus(): Promise<string>;
   /** WhatsApp groups the session is in, sorted by name. Throws on error. */
@@ -63,6 +67,18 @@ export function normalizeGroups(data: unknown): WhatsAppGroup[] {
     groups.push({ id, name: typeof nameRaw === 'string' && nameRaw.trim() ? nameRaw.trim() : id });
   }
   return groups.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/** The id of a sent message from WAHA's sendText response (`id` is a string or { _serialized, id }); null when absent. */
+export function sentMessageId(data: unknown): string | null {
+  const id = data && typeof data === 'object' ? (data as Record<string, unknown>).id : undefined;
+  if (typeof id === 'string' && id) return id;
+  if (id && typeof id === 'object') {
+    const o = id as Record<string, unknown>;
+    if (typeof o._serialized === 'string' && o._serialized) return o._serialized;
+    if (typeof o.id === 'string' && o.id) return o.id;
+  }
+  return null;
 }
 
 export function createWhatsApp(
@@ -132,6 +148,40 @@ export function createWhatsApp(
       if (typeof data.status !== 'string' || !data.status) throw new Error('WAHA session status missing in response');
       return data.status;
     },
+    async resolveLid(lid) {
+      const res = await api(`/api/${encodeURIComponent(env.WAHA_SESSION)}/lids/${encodeURIComponent(lid)}`, {}, STATUS_TIMEOUT_MS);
+      if (res.status === 404) return null;
+      if (!res.ok) throw new Error(`WAHA lid lookup failed: HTTP ${res.status}`);
+      const data = (await res.json().catch(() => null)) as { pn?: unknown } | null;
+      const digits = typeof data?.pn === 'string' ? data.pn.split('@')[0]!.split(':')[0]! : '';
+      return /^\d{6,20}$/.test(digits) ? digits : null;
+    },
+    async downloadMedia(mediaUrl, maxBytes) {
+      const base = new URL(env.WAHA_URL);
+      let target: URL;
+      try { target = new URL(mediaUrl); } catch { throw new Error('WAHA media url is invalid'); }
+      // Only WAHA's file route is fetched (with the API key); WAHA may report its public host, so it is rewritten to our own origin.
+      if (!target.pathname.startsWith('/api/files/')) throw new Error('WAHA media url has an unexpected path');
+      if (target.origin !== base.origin) target = new URL(`${target.pathname}${target.search}`, base);
+      if (target.pathname.includes('..')) throw new Error('WAHA media url is invalid');
+      const res = await fetchImpl(target.toString(), { headers: { 'X-Api-Key': env.WAHA_API_KEY }, signal: AbortSignal.timeout(30_000), redirect: 'error' });
+      if (!res.ok) throw new Error(`WAHA media download failed: HTTP ${res.status}`);
+      const len = Number(res.headers.get('content-length') ?? 0);
+      if (len > maxBytes) throw new Error('WAHA media is too large');
+      const chunks: Buffer[] = [];
+      let size = 0;
+      if (res.body) {
+        const reader = res.body.getReader();
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          size += value.length;
+          if (size > maxBytes) { void reader.cancel().catch(() => {}); throw new Error('WAHA media is too large'); }
+          chunks.push(Buffer.from(value));
+        }
+      }
+      return { data: Buffer.concat(chunks), type: res.headers.get('content-type') ?? 'application/octet-stream' };
+    },
     async sendDirectMessage(chatId, text) {
       const res = await fetchImpl(url, {
         method: 'POST',
@@ -143,6 +193,7 @@ export function createWhatsApp(
         const body = (await res.text().catch(() => '')).slice(0, 500);
         throw new Error(`WAHA sendText failed: HTTP ${res.status} ${body}`);
       }
+      return sentMessageId(await res.json().catch(() => null));
     },
     async sendGroupMessage(groupId, text, mentionNumbers) {
       const res = await fetchImpl(url, {

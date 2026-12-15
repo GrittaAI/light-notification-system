@@ -301,6 +301,12 @@ export async function runTaskNudges(db: DB, deps: NudgeDeps, now: Date = new Dat
     } catch (err) {
       log.error('sending update notices failed', { err });
     }
+    // assistant WhatsApp conversations and replies are kept 30 days (own guard as well)
+    try {
+      purgeAssistantMessages(db, now);
+    } catch (err) {
+      log.error('purging assistant messages failed', { err });
+    }
     const tasksByOwner = new Map<number, TaskRow[]>();
     const rows = db
       .prepare(
@@ -412,6 +418,13 @@ export async function runTaskNudges(db: DB, deps: NudgeDeps, now: Date = new Dat
     log.error('task nudge run crashed', { err });
   }
   return result;
+}
+
+/** Deletes assistant_messages and whatsapp_inbox rows older than 30 days. */
+export function purgeAssistantMessages(db: DB, now: Date): void {
+  const cutoff = new Date(now.getTime() - 30 * 24 * 3600_000).toISOString();
+  db.prepare(`DELETE FROM whatsapp_inbox WHERE received_at < ?`).run(cutoff);
+  db.prepare(`DELETE FROM assistant_messages WHERE created_at < ?`).run(cutoff);
 }
 
 // ---------- "added you / removed you" messages ----------

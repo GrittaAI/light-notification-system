@@ -14,6 +14,7 @@ import type { DB } from '../db.js';
 import { logger } from '../logger.js';
 import type { createNudgeApi } from '../nudge/api.js';
 import { addAudit } from '../store.js';
+import type { WhatsApp } from '../whatsapp.js';
 import {
   type AuthorizeRequest, checkAuthorize, exchangeCode, issueCode, type OAuthConfig, OAuthError, refreshTokens, registerClient, revokeToken, SCOPE, verifyAccessToken,
 } from './oauth.js';
@@ -31,6 +32,8 @@ export interface McpHttpDeps {
   auth: Auth;
   api: ReturnType<typeof createNudgeApi>;
   appName: string;
+  /** WAHA client for message_me. Without it that tool reports that WhatsApp is not configured. */
+  whatsapp?: Pick<WhatsApp, 'sendDirectMessage'>;
   now?: () => Date;
 }
 
@@ -109,7 +112,7 @@ function consentPage(res: http.ServerResponse, r: AuthorizeRequest, user: Sessio
   page(res, 200, `Allow ${r.client.clientName}?`, `
 <div class="stack"><h2 class="center">Allow ${app} to use your Pushup Nudge?</h2>
 <p class="muted center">Signed in as <strong>${esc(user.name)}</strong> (${esc(user.email)})</p></div>
-<div class="callout info"><span>${app} will be able to see your tasks and the lists you have access to; create, change, complete, snooze and delete tasks; and see and change your nudge settings. It acts as you, with exactly your access.</span></div>
+<div class="callout info"><span>${app} will be able to see your tasks and the lists you have access to; create, change, complete, snooze and delete tasks; see and change your nudge settings; and send you WhatsApp messages and read your replies to them. It acts as you, with exactly your access.</span></div>
 <p class="small muted">After you allow, you go back to <strong>${esc(hostOf(r.redirectUri))}</strong>. You can disconnect it any time in My nudges.</p>
 <form method="post" action="/oauth/authorize" class="stack">${hidden}
 <button class="btn block big" type="submit" name="decision" value="allow">Allow</button>
@@ -134,14 +137,14 @@ function redirectWith(res: http.ServerResponse, redirectUri: string, params: Rec
 
 // ---------- node <-> fetch ----------
 
-function toWebRequest(req: http.IncomingMessage, url: string, body: Buffer | undefined): Request {
+function toWebRequest(req: http.IncomingMessage, res: http.ServerResponse, url: string, body: Buffer | undefined): Request {
   const headers = new Headers();
   for (const [k, v] of Object.entries(req.headers)) {
     if (v === undefined) continue;
     for (const one of Array.isArray(v) ? v : [v]) headers.append(k, one);
   }
   const ac = new AbortController();
-  req.socket.once('close', () => ac.abort());
+  res.once('close', () => ac.abort());
   return new Request(url, { method: req.method, headers, body: body && body.length ? new Uint8Array(body) : undefined, signal: ac.signal });
 }
 
@@ -175,7 +178,11 @@ export function createMcpRoutes(deps: McpHttpDeps) {
     (ctx) => {
       const user = ctx.authInfo?.extra?.user as SessionUser | undefined;
       if (!user) throw new Error('MCP request without a verified user');
-      return createNudgeMcpServer(deps.api, user, { appName: deps.appName, publicUrl: deps.publicUrl, now });
+      const clientId = ctx.authInfo?.clientId;
+      const client = clientId ? db.prepare(`SELECT client_name FROM oauth_clients WHERE client_id = ?`).get(clientId) as { client_name: string } | undefined : undefined;
+      return createNudgeMcpServer(deps.api, user, {
+        appName: deps.appName, publicUrl: deps.publicUrl, now, db, clientName: client?.client_name || 'Claude', ...(deps.whatsapp && { whatsapp: deps.whatsapp }),
+      });
     },
     { onerror: (e) => log.warn('mcp request failed', { err: e.message }) },
   );
@@ -277,7 +284,7 @@ export function createMcpRoutes(deps: McpHttpDeps) {
     if (!mcpLimit(`u:${v.user.email}`, now().getTime())) { req.resume(); return json(res, 429, { error: 'too many requests' }, CORS); }
     const body = req.method === 'POST' ? await readRaw(req, MAX_MCP_BYTES) : undefined;
     if (body === null) return json(res, 413, { error: 'request too large' }, CORS);
-    const request = toWebRequest(req, `${deps.publicUrl}${url.pathname}${url.search}`, body);
+    const request = toWebRequest(req, res, `${deps.publicUrl}${url.pathname}${url.search}`, body);
     const response = await handler.fetch(request, {
       authInfo: { token: bearer, clientId: v.clientId, scopes: v.scopes, expiresAt: v.expiresAt, resource: new URL(cfg.resource), extra: { user: v.user } },
     });

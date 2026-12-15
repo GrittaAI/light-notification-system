@@ -160,3 +160,14 @@ Format: decision. Reason.
 - Nudge Phase 3 entered round 3 (last allowed); if it fails, stop and report to the user.
 - Nudge Phase 3 passed final review (round 3). Shipping with one accepted cosmetic issue: when an update prompt, an Undo and an error toast coincide, the error can briefly overlap the update prompt (prompt never lost; queued as polish, PLAN 14).
 - Before deploying new code to production, take an online SQLite backup (better-sqlite3 .backup()) inside the app container; no service stop needed, so no reminder is put at risk.
+
+## WhatsApp messages from the AI assistant (two-way)
+- The assistant's WhatsApp messages and replies are added to the existing Nudge MCP connector (message_me, get_replies, wait_for_reply) instead of a new service: same OAuth, people, WAHA link and deploy.
+- The recipient is always the signed-in person's own WhatsApp number; tools never take a number. Stops a prompt-injected assistant from messaging anyone else.
+- Inbound DMs are stored only for active people who got an assistant message in the last 7 days, and everything is purged after 30 days. We do not keep ordinary chats with the ops number.
+- Replies are matched by WhatsApp's quoted message id, else to the person's latest open question within 24 h.
+- The WAHA webhook is opt-in (WAHA_HOOK_URL + WAHA_HOOK_HMAC_KEY), HMAC-SHA512 verified, tasks role only, and WAHA downloads only audio media. Off by default so the WAHA session that sends call reminders gets no extra load until it's wanted.
+- Voice notes are transcribed with an OpenAI-compatible STT API (Groq Whisper free tier by default), asynchronously after the webhook answers. No key = stored as "voice note, not transcribed".
+- No outbound voice notes or calls: WAHA cannot place calls, and the user chose not to pay for Twilio or WAHA Plus.
+- wait_for_reply blocks at most 50 s (MCP clients time out long tool calls); longer waits are the assistant's own scheduled check-ins with get_replies.
+- Review fixes: media is fetched only from WAHA's /api/files/ route (any origin is rewritten to WAHA_URL), so a payload cannot make us call other WAHA APIs with the key. Voice notes left 'pending' by a restart are marked failed at startup, and wait_for_reply ignores a pending voice note older than 5 minutes, so a lost transcription never blocks a conversation.
