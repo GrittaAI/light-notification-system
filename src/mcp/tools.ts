@@ -443,10 +443,12 @@ export function createNudgeMcpServer(api: Api, user: SessionUser, opts: McpDeps)
       repeat_minutes: z.number().int().min(5).max(1440).nullable().optional().describe('Repeat while still pending'),
       quiet_hours: z.object({ enabled: z.boolean(), start: z.string().regex(/^\d{2}:\d{2}$/), end: z.string().regex(/^\d{2}:\d{2}$/) }).nullable().optional()
         .describe('IST, HH:MM 24-hour; may cross midnight'),
-      schedule: z.enum(['daily', 'due']).nullable().optional()
-        .describe('daily: one message at the start and one at the end of the day; due: a nudge as each task comes due, then repeating'),
+      schedule: z.enum(['before', 'due']).nullable().optional()
+        .describe('Per-task reminders. before (team default): two reminders per task, 1 hour and 10 minutes before it is due, one task per message; due: a nudge as each task comes due, repeating until done; null: the team default'),
+      standup: z.boolean().nullable().optional()
+        .describe('The daily standup (on by default): a morning and an evening WhatsApp list of everything pending (overdue, due today, no date), on top of the per-task reminders; null: the team default'),
       daily_times: z.object({ start: z.string().regex(/^\d{2}:\d{2}$/), end: z.string().regex(/^\d{2}:\d{2}$/) }).nullable().optional()
-        .describe('Start and end of day for the daily schedule, IST HH:MM 24-hour, start before end'),
+        .describe('Morning and evening standup times, IST HH:MM 24-hour, start before end'),
     }),
   }, run(async (a) => call('PUT', '/api/app/notify-settings', {
     ...(a.whatsapp !== undefined && { whatsapp: a.whatsapp }),
@@ -456,6 +458,7 @@ export function createNudgeMcpServer(api: Api, user: SessionUser, opts: McpDeps)
     ...(a.repeat_minutes !== undefined && { repeatMinutes: a.repeat_minutes }),
     ...(a.quiet_hours !== undefined && { quietHours: a.quiet_hours }),
     ...(a.schedule !== undefined && { nudgeSchedule: a.schedule }),
+    ...(a.standup !== undefined && { dailyDigest: a.standup }),
     ...(a.daily_times !== undefined && { dailyTimes: a.daily_times }),
   })));
 
@@ -467,14 +470,16 @@ export function createNudgeMcpServer(api: Api, user: SessionUser, opts: McpDeps)
 
   server.registerTool('preview_next_nudge', {
     title: 'Preview my next nudge',
-    description: 'The WhatsApp message your pending tasks would produce right now, and where it would go. Sends nothing.',
+    description: 'The WhatsApp message your pending tasks would produce right now, and where it would go. Sends nothing. kind: reminder (default, the per-task reminder) or standup (the morning/evening list).',
+    inputSchema: z.object({ kind: z.enum(['reminder', 'standup']).optional() }),
     annotations: { readOnlyHint: true },
-  }, run(async () => call('GET', '/api/app/nudge-preview')));
+  }, run(async (a) => call('GET', `/api/app/nudge-preview${a.kind === 'standup' ? '?kind=standup' : ''}`)));
 
   server.registerTool('send_test_nudge', {
     title: 'Send a test nudge',
     description: 'Sends that preview to WhatsApp now, marked as a test (does not change any task). Ask the user before sending.',
-  }, run(async () => call('POST', '/api/app/nudge-preview/send', {})));
+    inputSchema: z.object({ kind: z.enum(['reminder', 'standup']).optional() }),
+  }, run(async (a) => call('POST', '/api/app/nudge-preview/send', a.kind === 'standup' ? { kind: 'standup' } : {})));
 
   // ----- WhatsApp messages from the assistant: to the signed-in person, and (admins) to any active team member -----
 

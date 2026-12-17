@@ -353,10 +353,10 @@ export function createNudgeApi(deps: NudgeApiDeps) {
       prefs: {
         whatsapp: p.whatsapp, notifyTarget: p.notifyTarget, notifyGroupId: p.notifyGroupId,
         leadMinutes: p.leadMinutes, repeatMinutes: p.repeatMinutes, quietHours: p.quietHours, voiceTidy: p.voiceTidy,
-        nudgeSchedule: p.nudgeSchedule, dailyTimes: p.dailyTimes,
+        nudgeSchedule: p.nudgeSchedule, dailyDigest: p.dailyDigest, dailyTimes: p.dailyTimes,
       },
       team: {
-        schedule: team.schedule, dailyTimes: team.dailyTimes,
+        schedule: team.schedule, dailyDigest: team.dailyDigest, dailyTimes: team.dailyTimes,
         leadMinutes: team.leadMinutes, repeatMinutes: team.repeatMinutes, quietHours: team.quietHours, mergeAheadMinutes: team.mergeAheadMinutes, defaultGroupId: team.defaultGroupId,
       },
     });
@@ -381,7 +381,7 @@ export function createNudgeApi(deps: NudgeApiDeps) {
     addAudit(db, user.email, 'person_notify_update', {
       id: p.id, email: p.email, notifyTarget: after.notifyTarget, whatsappSet: !!after.whatsapp,
       leadMinutes: after.leadMinutes, repeatMinutes: after.repeatMinutes, quietHours: after.quietHours, voiceTidy: after.voiceTidy,
-      nudgeSchedule: after.nudgeSchedule, dailyTimes: after.dailyTimes,
+      nudgeSchedule: after.nudgeSchedule, dailyDigest: after.dailyDigest, dailyTimes: after.dailyTimes,
     });
     return notifyView(user, after);
   }
@@ -437,18 +437,19 @@ export function createNudgeApi(deps: NudgeApiDeps) {
     return p;
   }
 
-  function previewFor(p: PersonRow) {
+  /** kind 'standup': the morning/evening list; anything else: the per-task reminder. */
+  function previewFor(p: PersonRow, kind: unknown) {
     const settings = { ...getTaskSettings(db), ...(deps.appName && { appName: deps.appName }) };
     const own = listTasks(db, [p.id], undefined);
     const tasks = [...own, ...listAssigned(db, p.id).filter((t) => !own.some((o) => o.id === t.id))];
-    return previewDigest(p, tasks, clock(), settings);
+    return previewDigest(p, tasks, clock(), settings, kind === 'standup' ? 'standup' : 'reminder');
   }
 
   const targetLabel = (t: { type: string; chatId: string }) => ({ type: t.type, chatId: t.chatId });
 
   function getPreview(user: SessionUser, query: URLSearchParams): ApiResult {
     const p = previewSubject(user, query.get('person'));
-    const r = previewFor(p);
+    const r = previewFor(p, query.get('kind'));
     if (!r.ok) {
       return ok({ person: { id: p.id, name: p.name }, ready: false, reason: r.reason, ...(r.reason === 'no_target' && { detail: r.detail }) });
     }
@@ -456,8 +457,9 @@ export function createNudgeApi(deps: NudgeApiDeps) {
   }
 
   async function sendPreview(user: SessionUser, body: unknown): Promise<ApiResult> {
-    const p = previewSubject(user, (body as { personId?: unknown } | null)?.personId);
-    const r = previewFor(p);
+    const b = (body ?? {}) as { personId?: unknown; kind?: unknown };
+    const p = previewSubject(user, b.personId);
+    const r = previewFor(p, b.kind);
     if (!r.ok) {
       throw new HttpError(409, r.reason === 'no_target' ? `Nudges can't be delivered yet: ${r.detail}` : 'No open tasks with a due date to preview');
     }

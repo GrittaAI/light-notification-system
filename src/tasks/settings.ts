@@ -5,12 +5,20 @@ import type { DB } from '../db.js';
 import { parseOrThrow } from '../store-errors.js';
 
 export interface QuietHours { enabled: boolean; start: string; end: string }
-/** 'daily': two digests a day, at the start and end of the day (IST). 'due': a nudge as each task comes due, repeating. */
-export type NudgeSchedule = 'daily' | 'due';
-/** The two daily digest times, HH:MM in Asia/Kolkata; start is before end. */
+/**
+ * Per-task reminders. 'before' (default): two reminders per task, 1 hour and 10 minutes before it is due, each about
+ * that task only. 'due': a nudge as each task comes due, repeating until done. The twice-a-day standup list is a
+ * separate switch (dailyDigest) that works with either.
+ */
+export type NudgeSchedule = 'before' | 'due';
+/** The 'before' schedule's reminders, in minutes before the due time (largest first). */
+export const REMIND_BEFORE_MINUTES = [60, 10] as const;
+/** The two standup times, HH:MM in Asia/Kolkata; start is before end. */
 export interface DailyTimes { start: string; end: string }
 export interface TaskSettings {
   schedule: NudgeSchedule;
+  /** The standup: a morning and an evening list of everything pending, on top of the per-task reminders. */
+  dailyDigest: boolean;
   dailyTimes: DailyTimes;
   leadMinutes: number;
   repeatMinutes: number;
@@ -21,7 +29,8 @@ export interface TaskSettings {
 }
 
 export const DEFAULT_TASK_SETTINGS: TaskSettings = {
-  schedule: 'daily',
+  schedule: 'before',
+  dailyDigest: true,
   dailyTimes: { start: '09:00', end: '18:00' },
   leadMinutes: 10,
   repeatMinutes: 10,
@@ -32,6 +41,7 @@ export const DEFAULT_TASK_SETTINGS: TaskSettings = {
 
 const KEYS = {
   schedule: 'tasks.schedule',
+  dailyDigest: 'tasks.daily_digest',
   dailyTimes: 'tasks.daily_times',
   leadMinutes: 'tasks.lead_minutes',
   repeatMinutes: 'tasks.repeat_minutes',
@@ -50,7 +60,8 @@ export const quietHoursSchema = () => z
   .object({ enabled: z.boolean({ error: 'Turn quiet hours on or off' }), start: hhmm, end: hhmm })
   .refine((q) => !q.enabled || q.start !== q.end, 'Start and end times must be different');
 
-export const scheduleSchema = () => z.enum(['daily', 'due'], { error: 'Choose twice a day or as tasks come due' });
+export const scheduleSchema = () => z.enum(['before', 'due'], { error: 'Choose before each task or until done' });
+export const dailyDigestSchema = () => z.boolean({ error: 'Turn the daily standup on or off' });
 
 export const dailyTimesSchema = () => z
   .object({ start: hhmm, end: hhmm }, { error: 'Choose a start and an end of day' })
@@ -58,6 +69,7 @@ export const dailyTimesSchema = () => z
 
 export const taskSettingsSchema = z.object({
   schedule: scheduleSchema(),
+  dailyDigest: dailyDigestSchema(),
   dailyTimes: dailyTimesSchema(),
   leadMinutes: minutes(1, 1440),
   repeatMinutes: minutes(5, 1440),
@@ -73,7 +85,9 @@ export function getTaskSettings(db: DB): TaskSettings {
     try { raw[r.key] = JSON.parse(r.value); } catch { /* ignore a corrupt value: its default applies */ }
   }
   const candidate = {
-    schedule: raw[KEYS.schedule] ?? DEFAULT_TASK_SETTINGS.schedule,
+    // 'daily' was a schedule before the standup became its own switch: it now means 'before' (+ the standup)
+    schedule: raw[KEYS.schedule] === 'daily' ? 'before' : raw[KEYS.schedule] ?? DEFAULT_TASK_SETTINGS.schedule,
+    dailyDigest: raw[KEYS.dailyDigest] ?? DEFAULT_TASK_SETTINGS.dailyDigest,
     dailyTimes: raw[KEYS.dailyTimes] ?? DEFAULT_TASK_SETTINGS.dailyTimes,
     leadMinutes: raw[KEYS.leadMinutes] ?? DEFAULT_TASK_SETTINGS.leadMinutes,
     repeatMinutes: raw[KEYS.repeatMinutes] ?? DEFAULT_TASK_SETTINGS.repeatMinutes,

@@ -246,14 +246,14 @@ describe('tasks API: activity', () => {
 
 describe('task settings API', () => {
   it('has defaults, validates, merges partial updates and audits', async () => {
-    const t = await setupNudge({ schedule: 'daily' });
+    const t = await setupNudge({ schedule: 'before', standup: true });
     const cookie = await t.loginSuper();
     const d = await t.request('GET', '/api/task-settings', { cookie });
     expect(d.json).toEqual({
-      schedule: 'daily', dailyTimes: { start: '09:00', end: '18:00' },
+      schedule: 'before', dailyDigest: true, dailyTimes: { start: '09:00', end: '18:00' },
       leadMinutes: 10, repeatMinutes: 10, mergeAheadMinutes: 5, defaultGroupId: null, quietHours: { enabled: false, start: '21:00', end: '09:00' },
     });
-    for (const bad of [{ schedule: 'hourly' }, { dailyTimes: { start: '18:00', end: '09:00' } }, { dailyTimes: { start: '9:00', end: '18:00' } }, { dailyTimes: { start: '10:00', end: '10:00' } }, { leadMinutes: 0 }, { leadMinutes: 1441 }, { repeatMinutes: 4 }, { mergeAheadMinutes: 16 }, { mergeAheadMinutes: -1 }, { mergeAheadMinutes: 2.5 }, { defaultGroupId: 'abc' }, { quietHours: { enabled: true, start: '9:00', end: '10:00' } },
+    for (const bad of [{ schedule: 'hourly' }, { schedule: 'daily' }, { dailyDigest: 'yes' }, { dailyTimes: { start: '18:00', end: '09:00' } }, { dailyTimes: { start: '9:00', end: '18:00' } }, { dailyTimes: { start: '10:00', end: '10:00' } }, { leadMinutes: 0 }, { leadMinutes: 1441 }, { repeatMinutes: 4 }, { mergeAheadMinutes: 16 }, { mergeAheadMinutes: -1 }, { mergeAheadMinutes: 2.5 }, { defaultGroupId: 'abc' }, { quietHours: { enabled: true, start: '9:00', end: '10:00' } },
       { quietHours: { enabled: true, start: '10:00', end: '10:00' } }, { leadMinutes: 1.5 }]) {
       expect((await t.request('PUT', '/api/task-settings', { cookie, body: bad })).status, JSON.stringify(bad)).toBe(400);
     }

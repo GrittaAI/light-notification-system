@@ -17,10 +17,10 @@ afterEach(() => { for (const s of servers.splice(0)) { s.close(); s.closeAllConn
 
 export interface Mail { to: string; subject: string; text: string }
 
-export async function setupNudge(opts: { db?: DB; env?: Record<string, unknown>; mailer?: boolean; publicDir?: string; whatsapp?: any; voiceLlm?: any; schedule?: 'daily' | 'due' } = {}) {
+export async function setupNudge(opts: { db?: DB; env?: Record<string, unknown>; mailer?: boolean; publicDir?: string; whatsapp?: any; voiceLlm?: any; schedule?: 'before' | 'due'; standup?: boolean } = {}) {
   const db = opts.db ?? openDb(':memory:');
-  // Most tests exercise the "as tasks come due" engine; the twice-a-day default has its own tests (schedule: 'daily').
-  setTaskSettings(db, { schedule: opts.schedule ?? 'due' });
+  // Most tests exercise the "as tasks come due" engine with the standup off; the standup has its own tests.
+  setTaskSettings(db, { schedule: opts.schedule ?? 'due', dailyDigest: opts.standup ?? false });
   let nowMs = T0;
   const mails: Mail[] = [];
   const env = {

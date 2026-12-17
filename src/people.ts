@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { whatsappSchemaWith } from './config.js';
 import type { DB } from './db.js';
 import { parseOrThrow, StoreError } from './store-errors.js';
-import { type DailyTimes, dailyTimesSchema, minutes, type NudgeSchedule, type QuietHours, quietHoursSchema, scheduleSchema } from './tasks/settings.js';
+import { type DailyTimes, dailyDigestSchema, dailyTimesSchema, minutes, type NudgeSchedule, type QuietHours, quietHoursSchema, scheduleSchema } from './tasks/settings.js';
 
 export type PersonRole = 'admin' | 'member';
 export type NotifyTarget = 'default' | 'group' | 'dm';
@@ -25,9 +25,11 @@ export interface PersonRow {
   leadMinutes: number | null;
   repeatMinutes: number | null;
   quietHours: QuietHours | null;
-  /** Personal schedule ('daily' = start and end of day, 'due' = as tasks come due); null = the team default. */
+  /** Personal per-task reminders ('before' = 1 h and 10 min before, 'due' = until done); null = the team default. */
   nudgeSchedule: NudgeSchedule | null;
-  /** Personal start/end of day for the daily schedule; null = the team default. */
+  /** The twice-a-day standup list on or off; null = the team default. */
+  dailyDigest: boolean | null;
+  /** Personal standup times; null = the team default. */
   dailyTimes: DailyTimes | null;
   /** The AI also corrects the wording of this person's voice tasks. */
   voiceTidy: boolean;
@@ -41,7 +43,7 @@ export interface PersonDbRow {
   id: number; email: string; name: string; whatsapp: string | null; role: PersonRole; active: number;
   notify_target: NotifyTarget; notify_group_id: string | null; created_at: string; updated_at: string;
   lead_minutes?: number | null; repeat_minutes?: number | null; quiet_hours?: string | null; voice_tidy?: number; avatar_at?: string | null;
-  nudge_schedule?: string | null; daily_times?: string | null;
+  nudge_schedule?: string | null; daily_times?: string | null; daily_digest?: number | null;
 }
 
 /** A stored quiet-hours override, or null when unset or unreadable (the team default then applies). */
@@ -62,13 +64,15 @@ function parseDaily(raw: string | null | undefined): DailyTimes | null {
   } catch { return null; }
 }
 
-const parseSchedule = (raw: string | null | undefined): NudgeSchedule | null => (raw === 'daily' || raw === 'due' ? raw : null);
+// 'daily' (the old twice-a-day schedule, migrated to 'before' + the standup) reads as 'before'
+const parseSchedule = (raw: string | null | undefined): NudgeSchedule | null => (raw === 'before' || raw === 'due' ? raw : raw === 'daily' ? 'before' : null);
 
 export const toPerson = (r: PersonDbRow): PersonRow => ({
   id: r.id, email: r.email, name: r.name, whatsapp: r.whatsapp, role: r.role, active: r.active === 1,
   notifyTarget: r.notify_target, notifyGroupId: r.notify_group_id,
   leadMinutes: r.lead_minutes ?? null, repeatMinutes: r.repeat_minutes ?? null, quietHours: parseQuiet(r.quiet_hours),
-  nudgeSchedule: parseSchedule(r.nudge_schedule), dailyTimes: parseDaily(r.daily_times),
+  nudgeSchedule: parseSchedule(r.nudge_schedule), dailyDigest: r.daily_digest === null || r.daily_digest === undefined ? null : r.daily_digest === 1,
+  dailyTimes: parseDaily(r.daily_times),
   voiceTidy: r.voice_tidy !== 0, avatarAt: r.avatar_at ?? null,
   createdAt: r.created_at, updatedAt: r.updated_at,
 });
@@ -246,12 +250,13 @@ export const notifyPrefsSchema = z.object({
   repeatMinutes: minutes(5, 1440).nullable().optional(),
   quietHours: quietHoursSchema().nullable().optional(),
   nudgeSchedule: scheduleSchema().nullable().optional(),
+  dailyDigest: dailyDigestSchema().nullable().optional(),
   dailyTimes: dailyTimesSchema().nullable().optional(),
   voiceTidy: z.boolean({ error: 'Turn AI wording on or off' }).optional(),
 });
 
 /** The fields only the person themselves (or the superadmin) may change after the person was created. */
-export const NOTIFY_FIELDS = ['whatsapp', 'notifyTarget', 'notifyGroupId', 'leadMinutes', 'repeatMinutes', 'quietHours', 'nudgeSchedule', 'dailyTimes', 'voiceTidy'] as const;
+export const NOTIFY_FIELDS = ['whatsapp', 'notifyTarget', 'notifyGroupId', 'leadMinutes', 'repeatMinutes', 'quietHours', 'nudgeSchedule', 'dailyDigest', 'dailyTimes', 'voiceTidy'] as const;
 
 /** Updates a person's own notification settings (where nudges go, WhatsApp number, timing). Validated on every write. */
 export function updateNotifyPrefs(db: DB, id: number, input: unknown): { before: PersonRow; after: PersonRow } {
@@ -269,13 +274,14 @@ export function updateNotifyPrefs(db: DB, id: number, input: unknown): { before:
   const quiet = pick('quietHours', before.quietHours) as QuietHours | null;
   const schedule = pick('nudgeSchedule', before.nudgeSchedule) as NudgeSchedule | null;
   const daily = pick('dailyTimes', before.dailyTimes) as DailyTimes | null;
+  const digest = pick('dailyDigest', before.dailyDigest) as boolean | null;
   const tidy = v.voiceTidy ?? before.voiceTidy;
   db.prepare(
     `UPDATE people SET whatsapp = ?, notify_target = ?, notify_group_id = ?, lead_minutes = ?, repeat_minutes = ?, quiet_hours = ?,
-       nudge_schedule = ?, daily_times = ?, voice_tidy = ?, updated_at = ?
+       nudge_schedule = ?, daily_digest = ?, daily_times = ?, voice_tidy = ?, updated_at = ?
      WHERE id = ?`,
   ).run(whatsapp, target, target === 'group' ? groupId : null, lead, repeat, quiet ? JSON.stringify(quiet) : null,
-    schedule, daily ? JSON.stringify(daily) : null, tidy ? 1 : 0, nowIso(), id);
+    schedule, digest === null ? null : digest ? 1 : 0, daily ? JSON.stringify(daily) : null, tidy ? 1 : 0, nowIso(), id);
   return { before, after: getPerson(db, id)! };
 }
 

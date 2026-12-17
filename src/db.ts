@@ -97,8 +97,9 @@ CREATE TABLE IF NOT EXISTS people (
   lead_minutes    INTEGER,                -- personal nudge timing; NULL = the team default (tasks.* settings)
   repeat_minutes  INTEGER,
   quiet_hours     TEXT,                   -- JSON {enabled,start,end}; NULL = the team default
-  nudge_schedule  TEXT,                   -- 'daily' (start and end of day) | 'due' (as tasks come due); NULL = the team default
-  daily_times     TEXT,                   -- JSON {start,end} HH:MM IST for the daily schedule; NULL = the team default
+  nudge_schedule  TEXT,                   -- per-task reminders: 'before' (1 h and 10 min before) | 'due' (until done); NULL = the team default
+  daily_digest    INTEGER,                -- the twice-a-day standup list: 1 on, 0 off; NULL = the team default
+  daily_times     TEXT,                   -- JSON {start,end} HH:MM IST for the standup; NULL = the team default
   voice_tidy      INTEGER NOT NULL DEFAULT 1, -- 1: the AI also corrects the wording of voice tasks
   avatar          BLOB,                   -- profile picture, compressed on the device (WebP/JPEG, <= 64 KB)
   avatar_type     TEXT,
@@ -245,6 +246,17 @@ CREATE TABLE IF NOT EXISTS task_update_notices (
 );
 CREATE INDEX IF NOT EXISTS idx_update_notices_pending ON task_update_notices (status, id);
 
+-- The 'before' schedule: which reminder (minutes before due) went to whom for a task's current due time. due_at is
+-- in the key, so a new due time gets fresh reminders. person_id 0 = the task's WhatsApp group.
+CREATE TABLE IF NOT EXISTS task_reminders_sent (
+  task_id    TEXT NOT NULL,
+  person_id  INTEGER NOT NULL,
+  due_at     TEXT NOT NULL,
+  offset_min INTEGER NOT NULL,
+  sent_at    TEXT NOT NULL,
+  PRIMARY KEY (task_id, person_id, due_at, offset_min)
+);
+
 -- WhatsApp messages "X added you to a task" / "X removed you from a task", queued in the same transaction as the
 -- change and sent by the nudge job (retried until sent). An add and a remove of the same person that were never
 -- sent cancel out.
@@ -297,7 +309,8 @@ CREATE TABLE IF NOT EXISTS task_nudge_state (
   owner_person_id INTEGER PRIMARY KEY,
   next_digest_at  TEXT,
   last_digest_at  TEXT,
-  last_daily_at   TEXT                    -- the daily-schedule slot (start/end of day, UTC) last handled
+  last_daily_at   TEXT,                   -- the standup slot (start/end of day, UTC) last handled
+  daily_sent      TEXT                    -- JSON ["<slot>|<chat id>"]: standup chats already sent for the current slot (retry only the rest)
 );
 
 -- Assistant (MCP) WhatsApp conversations: what the assistant sent a person, and their replies.
@@ -389,6 +402,22 @@ function addMissingColumns(db: DB): void {
     if (!hasColumn(db, 'people', 'nudge_schedule')) db.exec(`ALTER TABLE people ADD COLUMN nudge_schedule TEXT`);
     if (!hasColumn(db, 'people', 'daily_times')) db.exec(`ALTER TABLE people ADD COLUMN daily_times TEXT`);
     if (!hasColumn(db, 'task_nudge_state', 'last_daily_at')) db.exec(`ALTER TABLE task_nudge_state ADD COLUMN last_daily_at TEXT`);
+    // The standup becomes its own switch next to the per-task reminders (NULL = team default, which is on).
+    if (!hasColumn(db, 'people', 'daily_digest')) db.exec(`ALTER TABLE people ADD COLUMN daily_digest INTEGER`);
+    if (!hasColumn(db, 'task_nudge_state', 'daily_sent')) db.exec(`ALTER TABLE task_nudge_state ADD COLUMN daily_sent TEXT`);
+    // Dec 2026: the team default becomes "1 hour and 10 minutes before each task" (once; people's own choices stay).
+    if (!db.prepare(`SELECT 1 FROM kv WHERE key = 'schedule_before_default_at'`).get()) {
+      db.prepare(`UPDATE settings SET value = '"before"', updated_at = ? WHERE key = 'tasks.schedule'`).run(new Date().toISOString());
+      db.prepare(`INSERT INTO kv (key, value, updated_at) VALUES ('schedule_before_default_at', ?, ?)`).run(new Date().toISOString(), new Date().toISOString());
+    }
+    // Dec 2026: "twice a day" is no longer a schedule but the standup switch. Once: people who picked it get
+    // 'before each task' plus the standup they had; a team 'daily' becomes 'before' (the standup is on by default).
+    if (!db.prepare(`SELECT 1 FROM kv WHERE key = 'standup_switch_at'`).get()) {
+      const at = new Date().toISOString();
+      db.prepare(`UPDATE people SET nudge_schedule = 'before', daily_digest = 1, updated_at = ? WHERE nudge_schedule = 'daily'`).run(at);
+      db.prepare(`UPDATE settings SET value = '"before"', updated_at = ? WHERE key = 'tasks.schedule' AND value = '"daily"'`).run(at);
+      db.prepare(`INSERT INTO kv (key, value, updated_at) VALUES ('standup_switch_at', ?, ?)`).run(at, at);
+    }
     if (!hasColumn(db, 'people', 'voice_tidy')) db.exec(`ALTER TABLE people ADD COLUMN voice_tidy INTEGER NOT NULL DEFAULT 1`);
     if (!hasColumn(db, 'people', 'avatar')) db.exec(`ALTER TABLE people ADD COLUMN avatar BLOB`);
     if (!hasColumn(db, 'people', 'avatar_type')) db.exec(`ALTER TABLE people ADD COLUMN avatar_type TEXT`);

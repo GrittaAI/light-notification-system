@@ -267,7 +267,7 @@ describe('runTaskNudges', () => {
     expect(w.sent[0]).toMatchObject({ to: GROUP, mentions: [NUM] });
     expect(col(w.db, id, 'first_alert_sent_at')).toBe(at(0).toISOString());
     expect(col(w.db, id, 'last_notified_at')).toBe(at(0).toISOString());
-    expect(state(w.db)).toEqual([{ owner_person_id: w.ann.id, next_digest_at: at(10).toISOString(), last_digest_at: at(0).toISOString(), last_daily_at: null }]);
+    expect(state(w.db)).toEqual([{ owner_person_id: w.ann.id, next_digest_at: at(10).toISOString(), last_digest_at: at(0).toISOString(), last_daily_at: null, daily_sent: null }]);
     expect(w.db.prepare(`SELECT owner_person_id, sent_at, target, task_ids FROM task_digests`).all())
       .toEqual([{ owner_person_id: w.ann.id, sent_at: at(0).toISOString(), target: GROUP, task_ids: JSON.stringify([id]) }]);
   });
