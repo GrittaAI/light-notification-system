@@ -774,3 +774,9 @@ img, a { -webkit-user-drag: none; }
 .standup-card .sched-row { align-items: center; }
 .standup-card .sched-row .switch { flex: none; }
 .sched-extra [data-preview] { padding-top: 8px; }
+/* where a change came from: "via Ravi's Claude · asked by Ravi (per the AI)" */
+.src-tag { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; line-height: 16px; color: var(--primary); margin-top: 2px; }
+.src-tag .icon { flex: none; }
+.upd-who .src-tag { display: flex; }
+.meta.src-meta { color: var(--primary); }
+.conn-rename { padding: 4px 0; }

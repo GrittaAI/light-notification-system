@@ -1,6 +1,7 @@
 // Nudge JSON API: /api/me, /api/app/* (tasks, any signed-in person) and the Nudge admin APIs
 // (/api/people, /api/access-grants, /api/task-settings; admin or superadmin only).
 
+import { cleanLabel } from '../tasks/source.js';
 import { z } from 'zod';
 import { HttpError, type SessionUser } from '../admin/auth.js';
 import { createGroupsCache } from '../admin/routes.js';
@@ -17,7 +18,7 @@ import type { VoiceLlm } from '../tasks/voice.js';
 import { getTaskSettings, setTaskSettings } from '../tasks/settings.js';
 import { logger } from '../logger.js';
 import type { WhatsApp } from '../whatsapp.js';
-import { disconnect, listConnections } from '../mcp/oauth.js';
+import { disconnect, renameConnection, listConnections } from '../mcp/oauth.js';
 import { deleteUpdate, editUpdate, listUpdates, postUpdate, seen, updateSummaries } from '../tasks/updates.js';
 
 const log = logger.child({ module: 'nudge-api' });
@@ -667,7 +668,14 @@ export function createNudgeApi(deps: NudgeApiDeps) {
             throw wahaFail('could not list WhatsApp groups', err);
           }
         } else if (sub === 'connections' && method === 'GET' && segments.length === 2) result = ok(listConnections(db, user.email, clock()));
-        else if (sub === 'connections' && method === 'DELETE' && segments.length === 3) {
+        else if (sub === 'connections' && method === 'PUT' && segments.length === 3) {
+          // rename a connection: its name is shown as the source of the changes made through it
+          const label = cleanLabel((body as { label?: unknown } | null)?.label);
+          if (!label) throw new StoreError('validation', 'validation failed', { label: 'Give the connection a name' });
+          const r = renameConnection(db, user.email, parseIntId(segments[2]), label);
+          if (!r) throw new HttpError(404, 'not found');
+          result = ok(r);
+        } else if (sub === 'connections' && method === 'DELETE' && segments.length === 3) {
           // AI apps (Claude, ChatGPT) the person connected through the MCP connector; each person manages their own
           const gone = disconnect(db, user.email, parseIntId(segments[2]));
           if (!gone) throw new HttpError(404, 'not found');

@@ -681,19 +681,37 @@ function connectionsBlock(ctx) {
     let rows;
     try { rows = await api('GET', '/api/app/connections'); } catch (e) { fill(list, h('p', { class: 'small muted' }, e.network ? 'Connect to the internet to see your apps.' : e.message)); return; }
     const now = Date.now();
-    fill(list, rows.length ? rows.map((r) => h('div', { class: 'row conn-row' },
-      h('span', { class: 'icon-chip' }, icon('layers', 'sm')),
-      h('span', { class: 'li-body' }, h('span', { class: 'li-head' }, r.app),
-        h('span', { class: 'li-sub' }, `Connected ${fmtDateTime(Date.parse(r.connectedAt), now)}${r.lastUsedAt ? ` · last used ${fmtRelative(Date.parse(r.lastUsedAt), now)}` : ''}`)),
-      h('button', { type: 'button', class: 'btn text', onclick: async (ev) => {
-        ev.target.disabled = true;
-        try { await api('DELETE', `/api/app/connections/${r.id}`); toast(`${r.app} disconnected`); } catch (e) { toast(e.message, { kind: 'error' }); }
+    const rename = (r, row) => {
+      const input = h('input', { class: 'input', type: 'text', maxlength: '60', value: r.label, 'aria-label': `Name for ${r.app}` });
+      const save = async () => {
+        const v = input.value.trim();
+        if (!v || v === r.label) { load(); return; }
+        try { await api('PUT', `/api/app/connections/${r.id}`, { label: v }); toast('Connection renamed'); } catch (e) { toast(errText(e), { kind: 'error' }); }
         load();
-      } }, 'Disconnect')))
+      };
+      input.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') save(); if (ev.key === 'Escape') load(); });
+      row.replaceWith(h('div', { class: 'stack conn-rename' }, input,
+        h('p', { class: 'small muted' }, 'Tasks and updates made through it show this name, e.g. "via Ravi\'s Claude".'),
+        h('div', { class: 'row' }, h('span', { class: 'spacer' }), h('button', { type: 'button', class: 'btn text', onclick: load }, 'Cancel'), h('button', { type: 'button', class: 'btn', onclick: save }, 'Save'))));
+      input.focus();
+    };
+    fill(list, rows.length ? rows.map((r) => {
+      const row = h('div', { class: 'row conn-row' },
+        h('span', { class: 'icon-chip' }, icon('sparkles', 'sm')),
+        h('span', { class: 'li-body' }, h('span', { class: 'li-head' }, r.label),
+          h('span', { class: 'li-sub' }, `${r.label !== r.app ? `${r.app} · ` : ''}Connected ${fmtDateTime(Date.parse(r.connectedAt), now)}${r.lastUsedAt ? ` · last used ${fmtRelative(Date.parse(r.lastUsedAt), now)}` : ''}`)),
+        h('button', { type: 'button', class: 'icon-btn', 'aria-label': `Rename ${r.label}`, title: 'Rename', onclick: () => rename(r, row) }, icon('pencil', 'sm')),
+        h('button', { type: 'button', class: 'btn text', onclick: async (ev) => {
+          ev.target.disabled = true;
+          try { await api('DELETE', `/api/app/connections/${r.id}`); toast(`${r.label} disconnected`); } catch (e) { toast(e.message, { kind: 'error' }); }
+          load();
+        } }, 'Disconnect'));
+      return row;
+    })
       : h('p', { class: 'small muted' }, 'No AI apps connected yet.'));
   };
   fill(box,
-    h('p', { class: 'muted' }, 'Manage your tasks from Claude or ChatGPT: add a custom connector with this address, then sign in with your Pushup Nudge account. The app acts as you, with your access.'),
+    h('p', { class: 'muted' }, 'Manage your tasks from Claude or ChatGPT: add a custom connector with this address, then sign in with your Pushup Nudge account. The app acts as you, with your access. Give each connection a name (e.g. "Ravi\'s Claude") so tasks show who made them.'),
     h('input', { class: 'input', id: 'n-mcp-url', type: 'text', readonly: true, value: url, 'aria-label': 'Connector address', onfocus: (ev) => ev.target.select() }),
     h('div', { class: 'row' }, copy),
     list);

@@ -3,6 +3,7 @@
 // Every new update or reply queues a direct WhatsApp message to everyone involved in the task (owner + people on
 // it) except the author, in the same transaction as the post (sent by the nudge job). Access is checked by the API.
 
+import { currentSource, sourceDetails } from './source.js';
 import { z } from 'zod';
 import type { DB } from '../db.js';
 import { parseOrThrow, StoreError } from '../store-errors.js';
@@ -23,6 +24,10 @@ export interface TaskUpdate {
   editedAt: string | null;
   /** People @tagged in it (person ids). */
   mentions: number[];
+  /** Posted through an AI connection: its name; null when posted in the app. */
+  via: string | null;
+  /** Who asked the AI to post it, as the AI reported it (not verified). */
+  requestedBy: string | null;
   images: UpdateImage[];
   replies: TaskUpdate[];
 }
@@ -34,7 +39,7 @@ export const updateInputSchema = z.object({
   mentions: z.array(z.number().int().positive()).max(20, 'Tag at most 20 people').optional(),
 });
 
-interface Row { id: string; task_id: string; parent_id: string | null; author: string; author_name: string; body: string; created_at: string; edited_at: string | null; deleted_at: string | null; mentions: string | null }
+interface Row { id: string; task_id: string; parent_id: string | null; author: string; author_name: string; body: string; created_at: string; edited_at: string | null; deleted_at: string | null; mentions: string | null; via?: string | null; requested_by?: string | null }
 
 const parseMentions = (raw: string | null): number[] => { try { const v = JSON.parse(raw ?? '[]'); return Array.isArray(v) ? v.filter((x) => Number.isInteger(x)) : []; } catch { return []; } };
 
@@ -48,7 +53,7 @@ export function listUpdates(db: DB, taskId: string): TaskUpdate[] {
   for (const r of rows) {
     byId.set(r.id, {
       id: r.id, taskId: r.task_id, parentId: r.parent_id, author: r.author, authorName: r.author_name, authorPersonId: people.get(r.author) ?? null,
-      body: r.body, createdAt: r.created_at, editedAt: r.edited_at, mentions: parseMentions(r.mentions), images: [], replies: [],
+      body: r.body, createdAt: r.created_at, editedAt: r.edited_at, mentions: parseMentions(r.mentions), via: r.via ?? null, requestedBy: r.requested_by ?? null, images: [], replies: [],
     });
   }
   for (const i of imgs) byId.get(i.update_id)?.images.push({ id: i.id, width: i.width, height: i.height });
@@ -86,7 +91,7 @@ function applyMentions(db: DB, task: TaskRow, updateId: string, m: { tagged: num
     // the task's people changed: other devices must pull it (and stale edits see a conflict)
     db.prepare(`UPDATE tasks SET version = version + 1, updated_at = ? WHERE id = ?`).run(nowIso, task.id);
     db.prepare(`INSERT INTO task_activity (task_id, at, actor, action, details) VALUES (?, ?, ?, 'update', ?)`)
-      .run(task.id, nowIso, actor.email, JSON.stringify({ fields: ['assignees'], changes: {}, assignees: { added: m.toAdd, removed: [] }, via: 'mention' }));
+      .run(task.id, nowIso, actor.email, JSON.stringify({ fields: ['assignees'], changes: {}, assignees: { added: m.toAdd, removed: [] }, via: 'mention', ...sourceDetails() }));
   }
   const tag = db.prepare(`INSERT INTO task_update_notices (update_id, person_id, created_at, mentioned) VALUES (?, ?, ?, 1)
     ON CONFLICT(update_id, person_id) DO UPDATE SET mentioned = 1 WHERE status = 'pending'`);
@@ -111,8 +116,10 @@ export function postUpdate(db: DB, task: TaskRow, id: string, input: unknown, ac
   }
   const m = checkMentions(db, task, v.mentions ?? [], actor.personId);
   db.transaction(() => {
-    db.prepare(`INSERT INTO task_updates (id, task_id, parent_id, author, author_name, body, created_at, mentions) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run(id, task.id, v.parentId ?? null, actor.email.toLowerCase(), actor.name, v.body, nowIso, m.tagged.length ? JSON.stringify(m.tagged) : null);
+    const src = currentSource();
+    db.prepare(`INSERT INTO task_updates (id, task_id, parent_id, author, author_name, body, created_at, mentions, via, requested_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(id, task.id, v.parentId ?? null, actor.email.toLowerCase(), actor.name, v.body, nowIso, m.tagged.length ? JSON.stringify(m.tagged) : null,
+        src?.via ?? null, src?.requestedBy ?? null);
     // other devices see the new summary on their next pull; the version is NOT bumped (no edit conflicts)
     db.prepare(`UPDATE tasks SET updated_at = ? WHERE id = ?`).run(nowIso, task.id);
     if (actor.personId !== null) seen(db, task.id, actor.personId, nowIso);

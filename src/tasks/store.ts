@@ -1,6 +1,7 @@
 // Task repository: validation, optimistic versioning, the single place that re-arms alerts, and activity rows.
 // Access checks happen in the API layer (access.ts) before these functions are called.
 
+import { currentSource, sourceDetails } from './source.js';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { DB } from '../db.js';
@@ -41,6 +42,10 @@ export interface TaskRow {
   images: TaskImage[];
   /** The creator's name (from createdBy), for "Created by" in the app. */
   createdByName: string | null;
+  /** Made through an AI connection: its name (e.g. "Ravi's Claude"); null when made in the app. */
+  createdVia: string | null;
+  /** Who asked the AI to make it, as the AI reported it (not verified); null when not given. */
+  requestedBy: string | null;
   /** Where this task's nudges go: null = each person's own setting; 'group' = one message in notifyGroupId tagging
    *  everyone on the task (nobody gets it personally); 'dm' = a direct message to each person on the task. */
   notifyTarget: 'group' | 'dm' | null;
@@ -60,6 +65,7 @@ export interface TaskDbRow {
   updated_at: string; version: number; deleted_at: string | null; private: number;
   repeat: string | null; repeat_of: string | null; notify_target: string | null; notify_group_id: string | null;
   assigned_by: string | null; assigned_at: string | null;
+  created_via?: string | null; requested_by?: string | null;
 }
 
 export function toTask(r: TaskDbRow): TaskRow {
@@ -74,6 +80,7 @@ export function toTask(r: TaskDbRow): TaskRow {
     createdAt: r.created_at, updatedAt: r.updated_at, version: r.version, deletedAt: r.deleted_at, assignees: [], private: r.private === 1, repeat, repeatOf: r.repeat_of ?? null, images: [], createdByName: null,
     notifyTarget: r.notify_target === 'group' || r.notify_target === 'dm' ? r.notify_target : null, notifyGroupId: r.notify_group_id ?? null,
     assignedBy: r.assigned_by ?? null, assignedByName: null, assignedAt: r.assigned_at ?? null,
+    createdVia: r.created_via ?? null, requestedBy: r.requested_by ?? null,
   };
 }
 
@@ -244,9 +251,10 @@ function activityDetails(prev: Mutable | null, next: Mutable, changed: string[])
   return { fields: changed, changes };
 }
 
+/** Records one activity row; a change made through an AI connection also carries its source (and requester). */
 function addActivity(db: DB, taskId: string, actor: string, action: string, at: string, details: Record<string, unknown>): void {
   db.prepare(`INSERT INTO task_activity (task_id, at, actor, action, details) VALUES (?, ?, ?, ?, ?)`)
-    .run(taskId, at, actor, action, JSON.stringify(details));
+    .run(taskId, at, actor, action, JSON.stringify({ ...details, ...sourceDetails() }));
 }
 
 export type SaveResult = { ok: true; task: TaskRow } | { ok: false; conflict: TaskRow };
@@ -259,13 +267,15 @@ function persist(db: DB, id: string, prev: TaskRow | null, next: Mutable, change
   rearmed = false, assignees?: { set: number[]; added: number[]; removed: number[] }, extra?: Record<string, unknown>): TaskRow {
   return db.transaction(() => {
     if (!prev) {
+      const src = currentSource();
       db.prepare(
         `INSERT INTO tasks (id, owner_person_id, title, notes, status, priority, due_at, checklist_json, snoozed_until, completed_at,
-           first_alert_sent_at, last_notified_at, created_by, created_at, updated_at, version, deleted_at, private, repeat, notify_target, notify_group_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 1, ?, ?, ?, ?, ?)`,
+           first_alert_sent_at, last_notified_at, created_by, created_at, updated_at, version, deleted_at, private, repeat, notify_target, notify_group_id,
+           created_via, requested_by)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(id, next.ownerPersonId, next.title, next.notes, next.status, next.priority, next.dueAt, JSON.stringify(next.checklist),
         next.snoozedUntil, next.completedAt, next.firstAlertSentAt, actor, nowIso, nowIso, next.deletedAt, next.private ? 1 : 0,
-        next.repeat ? JSON.stringify(next.repeat) : null, next.notifyTarget, next.notifyGroupId);
+        next.repeat ? JSON.stringify(next.repeat) : null, next.notifyTarget, next.notifyGroupId, src?.via ?? null, src?.requestedBy ?? null);
     } else {
       const info = db.prepare(
         `UPDATE tasks SET owner_person_id = ?, title = ?, notes = ?, status = ?, priority = ?, due_at = ?, checklist_json = ?,

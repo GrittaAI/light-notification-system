@@ -2,6 +2,8 @@
 // Every tool calls the same Nudge API code as the app, as the signed-in person, so access rules (lists, grants,
 // shared and private tasks, superadmin-only settings) and the WhatsApp nudge engine behave exactly as in the app.
 
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { cleanLabel, withSource } from '../tasks/source.js';
 import { randomUUID } from 'node:crypto';
 import { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
@@ -22,6 +24,7 @@ interface Task {
   dueAt: string | null; checklist: { id: string; text: string; done: boolean }[]; snoozedUntil: string | null; completedAt: string | null;
   assignees: number[]; private: boolean; images: { id: string }[]; repeat: RepeatRule | null;
   notifyTarget: 'group' | 'dm' | null; notifyGroupId: string | null; repeatOf: string | null; version: number; deleted: boolean; createdAt: string; updatedAt: string;
+  createdBy?: string; createdByName?: string | null; createdVia?: string | null; requestedBy?: string | null;
 }
 
 /** A tool-level failure: shown to the model as an error result (isError), never a protocol error. */
@@ -83,7 +86,14 @@ export interface McpDeps {
   whatsapp?: Pick<WhatsApp, 'sendDirectMessage'>;
   /** The connected app's name (Claude, ChatGPT...) shown on WhatsApp messages. */
   clientName?: string;
+  /** This connection's name (e.g. "Ravi's Claude"): recorded as the source of every change made through it. */
+  connectionLabel?: string;
 }
+
+/** Who asked for the change being made (the tool's requested_by), for the API calls of that one tool call. */
+const requester = new AsyncLocalStorage<string | undefined>();
+const REQUESTED_BY = z.string().max(60).optional()
+  .describe('Who asked you for this change, when someone other than the signed-in person did or several people share this account (their name). Shown on the task as "requested by", marked as reported by the AI.');
 
 export function createNudgeMcpServer(api: Api, user: SessionUser, opts: McpDeps): McpServer {
   const { db } = opts;
@@ -93,6 +103,7 @@ export function createNudgeMcpServer(api: Api, user: SessionUser, opts: McpDeps)
     instructions: `${opts.appName} is the team's task list with WhatsApp nudges. Tools act as ${user.name} (${user.email}, ${user.role}) with exactly their access. `
       + 'Times are India time (IST, UTC+05:30): pass due times as ISO 8601 (without an offset they are read as IST) and show them to the user in IST. '
       + 'A task with a due time gets WhatsApp nudges automatically before it is due. Use list_people to find people for sharing or for another person\'s list. '
+      + 'When several people share this account, or someone other than the signed-in person asked for a change, pass requested_by with their name on the tool that makes the change. '
       + 'Use message_me to send the signed-in person a short WhatsApp message when they are away and something needs their attention; keep it brief, and fetch their replies (text or transcribed voice notes) with wait_for_reply or get_replies.'
       + (canMessageTeam ? ' As an admin, use message_person to WhatsApp a team member the user asks you to (confirm who with the user when it is not clear); their replies come back the same way.' : ''),
   });
@@ -105,7 +116,9 @@ export function createNudgeMcpServer(api: Api, user: SessionUser, opts: McpDeps)
     const url = new URL(path, 'http://x');
     const segments = url.pathname.split('/').slice(2).filter(Boolean).map(decodeURIComponent);
     try {
-      return await api(user, method, segments, url.searchParams, body);
+      const via = opts.connectionLabel || opts.clientName || 'An AI app';
+      const requestedBy = cleanLabel(requester.getStore());
+      return await withSource({ via, ...(requestedBy && { requestedBy }) }, () => api(user, method, segments, url.searchParams, body));
     } catch (e) {
       if (e instanceof HttpError || e instanceof StoreError) {
         const fields = e.fields ? ` (${Object.entries(e.fields).map(([k, v]) => `${k}: ${v}`).join('; ')})` : '';
@@ -116,7 +129,8 @@ export function createNudgeMcpServer(api: Api, user: SessionUser, opts: McpDeps)
     }
   }
   const run = <A>(fn: (a: A) => Promise<unknown>) => async (a: A) => {
-    try { return ok(await fn(a)); } catch (e) { if (e instanceof ToolFail) return err(e.message); throw e; }
+    const req = a && typeof a === 'object' ? (a as { requested_by?: unknown }).requested_by : undefined;
+    try { return ok(await requester.run(typeof req === 'string' ? req : undefined, () => fn(a))); } catch (e) { if (e instanceof ToolFail) return err(e.message); throw e; }
   };
 
   let peopleCache: { team: Person[]; owners: Owner[] } | null = null;
@@ -171,6 +185,9 @@ export function createNudgeMcpServer(api: Api, user: SessionUser, opts: McpDeps)
       ...(t.repeatOf && { completedOccurrenceOf: t.repeatOf }),
       ...(t.images?.length && { photos: t.images.length }),
       ...(t.deleted && { deleted: true }),
+      ...(full && t.createdBy && { createdBy: t.createdByName || t.createdBy }),
+      ...(t.createdVia && { createdVia: t.createdVia }),
+      ...(t.requestedBy && { requestedBy: `${t.requestedBy} (as reported by the AI)` }),
       ...(full ? { notes: t.notes, checklist: t.checklist.map((c) => ({ text: c.text, done: c.done })), created: fmtIst(t.createdAt), updated: fmtIst(t.updatedAt) }
         : { ...(t.notes && { notes: t.notes.length > 200 ? `${t.notes.slice(0, 200)}…` : t.notes }), ...(t.checklist.length && { checklist: `${t.checklist.filter((c) => c.done).length}/${t.checklist.length} done` }) }),
       link: `${opts.publicUrl}/#/t/${t.id}`,
@@ -273,6 +290,7 @@ export function createNudgeMcpServer(api: Api, user: SessionUser, opts: McpDeps)
     title: 'Post an update on a task',
     description: 'Posts a progress update (or a reply to one, with reply_to = its id) on a task, as the signed-in person. Everyone involved in the task gets it as a direct WhatsApp message. Anyone who can see the task may post.',
     inputSchema: z.object({
+      requested_by: REQUESTED_BY,
       task_id: z.string(), text: z.string().min(1).max(5000), reply_to: z.string().optional().describe('The update id to reply to (from get_task)'),
       tag: z.array(z.union([z.string(), z.number()])).max(20).optional().describe('Team members to @tag (names or ids): they get a WhatsApp, and are added to the task if not on it (private tasks: only people on it)'),
     }),
@@ -290,6 +308,7 @@ export function createNudgeMcpServer(api: Api, user: SessionUser, opts: McpDeps)
     description: 'Adds a task. With a due time it is nudged on WhatsApp before it is due (each person on it gets their own nudge). '
       + 'Goes in your own list unless `list` names another list you can edit.',
     inputSchema: z.object({
+      requested_by: REQUESTED_BY,
       title: z.string().min(1).max(200),
       notes: z.string().max(10_000).optional(),
       due: z.string().optional().describe('ISO 8601, e.g. 2026-11-25T17:30 (read as IST) or with an offset. A date alone = 9:00 AM IST.'),
@@ -326,6 +345,7 @@ export function createNudgeMcpServer(api: Api, user: SessionUser, opts: McpDeps)
     description: 'Changes a task: only the fields you pass change. Use complete_task / snooze_task for those actions. '
       + '`checklist` replaces the whole checklist; `share_with` replaces the people on it.',
     inputSchema: z.object({
+      requested_by: REQUESTED_BY,
       task_id: z.string(),
       title: z.string().min(1).max(200).optional(),
       notes: z.string().max(10_000).optional(),
@@ -369,7 +389,7 @@ export function createNudgeMcpServer(api: Api, user: SessionUser, opts: McpDeps)
   }));
 
   const action = (name: string, title: string, description: string, path: string, extra: Record<string, unknown> = {}) =>
-    server.registerTool(name, { title, description, inputSchema: z.object({ task_id: z.string() }), annotations: { idempotentHint: true, ...extra } },
+    server.registerTool(name, { title, description, inputSchema: z.object({ task_id: z.string(), requested_by: REQUESTED_BY }), annotations: { idempotentHint: true, ...extra } },
       run(async (a: { task_id: string }) => ({ task: await view(await call<Task>('POST', `/api/app/tasks/${encodeURIComponent(a.task_id)}/${path}`, {}), true) })));
   action('complete_task', 'Mark done', 'Marks a task done (for everyone on it). Its nudges stop. A repeating task keeps a done copy of this occurrence and moves to its next date.', 'done');
   action('reopen_task', 'Reopen', 'Reopens a done task; it is nudged again if it has a due time.', 'reopen');
@@ -378,7 +398,7 @@ export function createNudgeMcpServer(api: Api, user: SessionUser, opts: McpDeps)
   server.registerTool('snooze_task', {
     title: 'Snooze',
     description: 'Pauses a task\'s nudges for 15 minutes to 7 days. Pass minutes, or until (ISO 8601, IST when no offset).',
-    inputSchema: z.object({ task_id: z.string(), minutes: z.number().int().min(15).max(10_080).optional(), until: z.string().optional() }),
+    inputSchema: z.object({ task_id: z.string(), minutes: z.number().int().min(15).max(10_080).optional(), until: z.string().optional(), requested_by: REQUESTED_BY }),
     annotations: { idempotentHint: true },
   }, run(async (a) => {
     let minutes = a.minutes;
@@ -391,7 +411,7 @@ export function createNudgeMcpServer(api: Api, user: SessionUser, opts: McpDeps)
   server.registerTool('hand_over_task', {
     title: 'Hand over a task',
     description: 'Makes someone already on the task its owner (their list, their nudges); the current owner stays on it. Only the owner can do this.',
-    inputSchema: z.object({ task_id: z.string(), to: z.union([z.string(), z.number()]).describe('Who takes it over (name or id)') }),
+    inputSchema: z.object({ task_id: z.string(), to: z.union([z.string(), z.number()]).describe('Who takes it over (name or id)'), requested_by: REQUESTED_BY }),
   }, run(async (a) => {
     const p = await resolvePerson(a.to, 'team');
     return { task: await view(await call<Task>('POST', `/api/app/tasks/${encodeURIComponent(a.task_id)}/handover`, { personId: p.id }), true) };
@@ -400,7 +420,7 @@ export function createNudgeMcpServer(api: Api, user: SessionUser, opts: McpDeps)
   server.registerTool('delete_task', {
     title: 'Delete a task',
     description: 'Deletes a task for everyone on it (it can be restored with restore_task). Needs edit access to the owner\'s list.',
-    inputSchema: z.object({ task_id: z.string() }),
+    inputSchema: z.object({ task_id: z.string(), requested_by: REQUESTED_BY }),
     annotations: { destructiveHint: true, idempotentHint: true },
   }, run(async (a) => {
     const t = await call<Task>('DELETE', `/api/app/tasks/${encodeURIComponent(a.task_id)}`);
@@ -410,7 +430,7 @@ export function createNudgeMcpServer(api: Api, user: SessionUser, opts: McpDeps)
   server.registerTool('restore_task', {
     title: 'Restore a deleted task',
     description: 'Brings back a deleted task.',
-    inputSchema: z.object({ task_id: z.string() }),
+    inputSchema: z.object({ task_id: z.string(), requested_by: REQUESTED_BY }),
     annotations: { idempotentHint: true },
   }, run(async (a) => {
     const t = await getTask(a.task_id);

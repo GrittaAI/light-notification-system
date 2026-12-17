@@ -425,6 +425,14 @@ function updateBody(u) {
   const re = new RegExp(`(@(?:${names.map(esc).join('|')}))`, 'g');
   return u.body.split(re).map((part, i) => (i % 2 ? h('span', { class: 'mention' }, part) : part));
 }
+/** "via Ravi's Claude · asked by Ravi": made through an AI connection (the requester is what the AI reported, not checked). */
+function sourceText(via, requestedBy) {
+  return [via && `via ${via}`, requestedBy && `asked by ${requestedBy} (per the AI)`].filter(Boolean).join(' · ');
+}
+function sourceTag(via, requestedBy) {
+  return h('span', { class: 'src-tag', title: requestedBy ? 'Who asked is what the AI reported; it is not checked' : 'Made through a connected AI app' },
+    icon('sparkles', 'xs'), sourceText(via, requestedBy));
+}
 const canChangeUpdate = (u) => !!S.me && (u.author === S.me.email || S.me.role === 'superadmin');
 function updateCard(taskId, u, isReply) {
   const card = h(isReply ? 'div' : 'article', { class: isReply ? 'upd-reply' : 'upd-card', 'data-id': u.id });
@@ -464,7 +472,8 @@ function updateCard(taskId, u, isReply) {
   };
   fill(card,
     h('header', { class: 'upd-head' }, avatar(person, isReply ? 'xs' : 'sm'),
-      h('div', { class: 'upd-who' }, h('strong', {}, name), h('span', { class: 'small muted' }, u.pending ? 'Sending…' : postedAt(u.createdAt), u.editedAt && !u.pending ? ' · edited' : ''))),
+      h('div', { class: 'upd-who' }, h('strong', {}, name), h('span', { class: 'small muted' }, u.pending ? 'Sending…' : postedAt(u.createdAt), u.editedAt && !u.pending ? ' · edited' : ''),
+        (u.via || u.requestedBy) && sourceTag(u.via, u.requestedBy))),
     body,
     updatePhotos(taskId, u),
     !isReply && (u.replies || []).length > 0 && h('div', { class: 'upd-replies' }, u.replies.map((r) => updateCard(taskId, r, true))),
@@ -2218,6 +2227,7 @@ function taskRow(t) {
       `${t.updates.count} update${t.updates.count === 1 ? '' : 's'}${t.updates.unseen ? ` · ${t.updates.unseen} new` : ''}`),
     t.repeat && h('span', { class: 'meta' }, icon('repeat'), repeatLabel(t.repeat)),
     t.private && h('span', { class: 'meta' }, icon('lock'), 'Private'),
+    t.createdVia && h('span', { class: 'meta src-meta', title: sourceText(t.createdVia, t.requestedBy) }, icon('sparkles'), t.requestedBy ? `${t.createdVia} · ${firstName(t.requestedBy)}` : t.createdVia),
     t.notifyTarget === 'group' && h('span', { class: 'meta' }, icon('send'), groupLabel(t.notifyGroupId)),
     t.notifyTarget === 'dm' && h('span', { class: 'meta' }, icon('message-circle'), 'Personal'),
     // a shared task says whose it is: "Ann's task" when someone else owns it, "Shared with Bob +1" when you do
@@ -2449,8 +2459,9 @@ function renderTask(id) {
         listItem({ lead: owner ? avatar(owner, 'sm') : h('span', { class: 'avatar sm' }, '?'), head: 'List', sub: h('span', { class: 'li-val' }, owner ? (owner.id === myOwnerId() ? 'My tasks' : owner.name) : 'Unknown') }),
         t.assignedBy && listItem({ lead: icon('send'), head: 'Assigned by', sub: h('span', { class: 'li-val' },
           `${t.assignedBy === (S.me && S.me.email) ? 'You' : t.assignedByName || t.assignedBy.split('@')[0]}${t.assignedAt ? ` · ${fmtDateTime(Date.parse(t.assignedAt), nowMs())}` : ''}`) }),
-        listItem({ lead: icon('user'), head: 'Created by', sub: h('span', { class: 'li-val' },
-          `${t.createdBy === (S.me && S.me.email) ? 'You' : t.createdByName || (t.createdBy || '').split('@')[0] || 'Someone'} · ${fmtDateTime(Date.parse(t.createdAt), nowMs())}`) })),
+        listItem({ lead: icon(t.createdVia ? 'sparkles' : 'user'), head: 'Created by', sub: h('span', { class: 'li-val' },
+          `${t.createdBy === (S.me && S.me.email) ? 'You' : t.createdByName || (t.createdBy || '').split('@')[0] || 'Someone'}${t.createdVia ? ` · via ${t.createdVia}` : ''} · ${fmtDateTime(Date.parse(t.createdAt), nowMs())}`) }),
+        t.requestedBy && listItem({ lead: icon('message-circle'), head: 'Asked by', sub: h('span', { class: 'li-val' }, `${t.requestedBy} · as reported by the AI, not checked`) })),
       h('div', {}, h('div', { class: 'block-label' }, icon('pencil', 'sm'), 'Notes', h('span', { class: 'spacer' }),
         editable && voiceSupported && h('button', { type: 'button', class: 'icon-btn tonal', id: 'notes-mic', 'aria-label': 'Dictate a note', title: 'Dictate a note',
           onclick: () => voiceSheet({ note: { onText: (txt) => appendToNotes(id, txt, notes) } }) }, icon('mic', 'sm'))),
@@ -2652,7 +2663,8 @@ async function loadActivity(id, refs) {
     if (!list.length) msg('No activity yet.');
     for (const a of list) {
       refs.activity.append(h('li', {}, h('span', { class: 'tl-icon' }, icon((ACTIVITY[a.action] || ['info'])[0])),
-        h('span', { class: 'li-body' }, h('span', {}, activityText(a)), h('span', { class: 'small muted' }, `${a.actor} · ${fmtDateTime(Date.parse(a.at), nowMs())}`))));
+        h('span', { class: 'li-body' }, h('span', {}, activityText(a)), h('span', { class: 'small muted' }, `${a.actor} · ${fmtDateTime(Date.parse(a.at), nowMs())}`),
+          a.details && (a.details.source || a.details.requestedBy) && sourceTag(a.details.source, a.details.requestedBy))));
     }
   } catch {
     msg('Activity is available when online.');

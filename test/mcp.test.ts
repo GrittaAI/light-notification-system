@@ -32,7 +32,7 @@ async function setup() {
   const r = (method: string, path: string, o: Parameters<typeof raw>[3] = {}) => raw(t.port, method, path, o);
 
   /** Registers a client, signs Ann in, allows it and exchanges the code: the whole Claude flow. */
-  async function connect(cookie = annC) {
+  async function connect(cookie = annC, label?: string) {
     const reg = await r('POST', '/oauth/register', { type: 'application/json', body: JSON.stringify({ client_name: 'Claude', redirect_uris: [REDIRECT], token_endpoint_auth_method: 'none' }) });
     expect(reg.status).toBe(201);
     const clientId = reg.json.client_id as string;
@@ -42,7 +42,7 @@ async function setup() {
     const consent = await r('GET', `/oauth/authorize?${form(params)}`, { headers: { Cookie: cookie } });
     expect(consent.status).toBe(200);
     expect(consent.body).toContain('Allow Claude to use your Pushup Nudge?');
-    const allow = await r('POST', '/oauth/authorize', { type: 'application/x-www-form-urlencoded', body: form({ ...params, decision: 'allow' }), headers: { Cookie: cookie, Origin: PUBLIC } });
+    const allow = await r('POST', '/oauth/authorize', { type: 'application/x-www-form-urlencoded', body: form({ ...params, decision: 'allow', ...(label !== undefined && { label }) }), headers: { Cookie: cookie, Origin: PUBLIC } });
     expect(allow.status).toBe(302);
     const loc = new URL(allow.headers.location!);
     expect(`${loc.origin}${loc.pathname}`).toBe(REDIRECT);
@@ -291,5 +291,68 @@ describe('MCP connector: tools', () => {
     expect(parseDue('2026-11-25T12:00:00Z')).toBe('2026-11-25T12:00:00.000Z');
     expect(() => parseDue('tomorrow 5pm')).toThrow(/ISO 8601/);
     void T0;
+  });
+});
+
+describe('MCP connector: who made a change, and through which connection', () => {
+  it('the consent page asks for a connection name, filled in with "<first name>\'s <app>"', async () => {
+    const { r, annC, connect } = await setup();
+    const c = await connect();
+    const page = await r('GET', `/oauth/authorize?${form(c.params)}`, { headers: { Cookie: annC } });
+    expect(page.body).toContain('Name this connection');
+    expect(page.body).toContain('value="ann&#39;s Claude"');
+  });
+
+  it('tasks, updates and activity made through a connection carry its name and who the AI says asked', async () => {
+    const { t, annC, connect, tool } = await setup();
+    const c = await connect(annC, "  Ravi's   Claude ");
+    const made = await tool(c.access, 'create_task', { title: 'Call the bank', requested_by: 'Ravi' });
+    expect(made.isError).toBe(false);
+    const id = made.data.created?.id ?? made.data.task?.id ?? made.data.id;
+    const row = t.db.prepare(`SELECT created_via, requested_by FROM tasks WHERE id = ?`).get(id);
+    expect(row).toEqual({ created_via: "Ravi's Claude", requested_by: 'Ravi' });
+    // without requested_by: only the connection
+    await tool(c.access, 'complete_task', { task_id: id });
+    const acts = t.db.prepare(`SELECT action, details FROM task_activity WHERE task_id = ? ORDER BY id`).all(id) as { action: string; details: string }[];
+    expect(JSON.parse(acts[0]!.details)).toMatchObject({ source: "Ravi's Claude", requestedBy: 'Ravi' });
+    expect(JSON.parse(acts.at(-1)!.details)).toMatchObject({ source: "Ravi's Claude" });
+    expect(JSON.parse(acts.at(-1)!.details).requestedBy).toBeUndefined();
+    // the app and get_task show it
+    const pulled = await t.request('GET', `/api/app/tasks/${id}`, { cookie: annC });
+    expect(pulled.json).toMatchObject({ createdVia: "Ravi's Claude", requestedBy: 'Ravi' });
+    const got = await tool(c.access, 'get_task', { task_id: id });
+    expect(JSON.stringify(got.data)).toContain("Ravi's Claude");
+    // updates
+    await tool(c.access, 'post_update', { task_id: id, text: 'Called, waiting', requested_by: 'Priya' });
+    const ups = await t.request('GET', `/api/app/tasks/${id}/updates`, { cookie: annC });
+    expect(ups.json[0]).toMatchObject({ via: "Ravi's Claude", requestedBy: 'Priya' });
+  });
+
+  it('changes made in the app have no source', async () => {
+    const { t, annC } = await setup();
+    const id = uuid();
+    await t.request('PUT', `/api/app/tasks/${id}`, { cookie: annC, body: { title: 'From the app' } });
+    expect(t.db.prepare(`SELECT created_via, requested_by FROM tasks WHERE id = ?`).get(id)).toEqual({ created_via: null, requested_by: null });
+    const d = JSON.parse((t.db.prepare(`SELECT details FROM task_activity WHERE task_id = ?`).get(id) as { details: string }).details);
+    expect(d.source).toBeUndefined();
+  });
+
+  it('a person sees and renames their connections; the new name is used from then on', async () => {
+    const { t, annC, connect, tool } = await setup();
+    const c = await connect(annC, '');
+    const list = await t.request('GET', '/api/app/connections', { cookie: annC });
+    expect(list.json[0]).toMatchObject({ app: 'Claude', label: 'Claude' });
+    const bad = await t.request('PUT', `/api/app/connections/${list.json[0].id}`, { cookie: annC, body: { label: '   ' } });
+    expect(bad.status).toBe(400);
+    const ren = await t.request('PUT', `/api/app/connections/${list.json[0].id}`, { cookie: annC, body: { label: "Priya's Claude" } });
+    expect(ren.status).toBe(200);
+    expect((await t.request('GET', '/api/app/connections', { cookie: annC })).json[0].label).toBe("Priya's Claude");
+    const made = await tool(c.access, 'create_task', { title: 'After rename' });
+    const id = made.data.created?.id ?? made.data.task?.id ?? made.data.id;
+    expect((t.db.prepare(`SELECT created_via FROM tasks WHERE id = ?`).get(id) as { created_via: string }).created_via).toBe("Priya's Claude");
+    // someone else cannot rename it
+    t.person('bob@example.com', 'member');
+    const bobC = await t.loginWithCode('bob@example.com');
+    expect((await t.request('PUT', `/api/app/connections/${list.json[0].id}`, { cookie: bobC, body: { label: 'x' } })).status).toBe(404);
   });
 });

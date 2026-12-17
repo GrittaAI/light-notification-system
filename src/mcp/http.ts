@@ -7,6 +7,7 @@
 //   POST /mcp                                          the MCP endpoint (Streamable HTTP), bearer token required
 // Only available when TASKS_PUBLIC_URL is set (the issuer and token audience must be the public address).
 
+import { cleanLabel } from '../tasks/source.js';
 import type http from 'node:http';
 import { createMcpHandler } from '@modelcontextprotocol/server';
 import type { Auth, SessionUser } from '../admin/auth.js';
@@ -115,6 +116,9 @@ function consentPage(res: http.ServerResponse, r: AuthorizeRequest, user: Sessio
 <div class="callout info"><span>${app} will be able to see your tasks and the lists you have access to; create, change, complete, snooze and delete tasks; see and change your nudge settings; and send you WhatsApp messages and read your replies to them${user.role === 'member' ? '' : '. As an admin, you can also have it WhatsApp a team member for you and read their replies'}. It acts as you, with exactly your access.</span></div>
 <p class="small muted">After you allow, you go back to <strong>${esc(hostOf(r.redirectUri))}</strong>. You can disconnect it any time in My nudges.</p>
 <form method="post" action="/oauth/authorize" class="stack">${hidden}
+<div class="field"><label for="conn-label">Name this connection</label>
+<input class="input" id="conn-label" type="text" name="label" maxlength="60" value="${esc(`${user.name.split(' ')[0]}'s ${r.client.clientName}`.slice(0, 60))}" autocomplete="off">
+<p class="small muted">Tasks and updates made through it show this name, e.g. "via Ravi's Claude". Useful when several people use this account.</p></div>
 <button class="btn block big" type="submit" name="decision" value="allow">Allow</button>
 <button class="btn text block" type="submit" name="decision" value="deny">Cancel</button>
 </form>`, `'self' ${redirectOrigin}`);
@@ -182,6 +186,7 @@ export function createMcpRoutes(deps: McpHttpDeps) {
       const client = clientId ? db.prepare(`SELECT client_name FROM oauth_clients WHERE client_id = ?`).get(clientId) as { client_name: string } | undefined : undefined;
       return createNudgeMcpServer(deps.api, user, {
         appName: deps.appName, publicUrl: deps.publicUrl, now, db, clientName: client?.client_name || 'Claude', ...(deps.whatsapp && { whatsapp: deps.whatsapp }),
+        connectionLabel: (ctx.authInfo?.extra?.label as string | undefined) || client?.client_name || 'An AI app',
       });
     },
     { onerror: (e) => log.warn('mcp request failed', { err: e.message }) },
@@ -250,8 +255,9 @@ export function createMcpRoutes(deps: McpHttpDeps) {
     if (f.get('decision') !== 'allow') {
       return redirectWith(res, r.req.redirectUri, { error: 'access_denied', error_description: 'The person did not allow access', state: r.req.state, iss: cfg.issuer });
     }
-    const code = issueCode(db, r.req, user.email, now());
-    addAudit(db, user.email, 'mcp_connect', { app: r.req.client.clientName, redirectHost: hostOf(r.req.redirectUri) });
+    const label = cleanLabel(f.get('label')) ?? r.req.client.clientName;
+    const code = issueCode(db, r.req, user.email, now(), label);
+    addAudit(db, user.email, 'mcp_connect', { app: r.req.client.clientName, label, redirectHost: hostOf(r.req.redirectUri) });
     log.info('mcp app connected', { app: r.req.client.clientName });
     redirectWith(res, r.req.redirectUri, { code, state: r.req.state, iss: cfg.issuer });
   }
@@ -286,7 +292,7 @@ export function createMcpRoutes(deps: McpHttpDeps) {
     if (body === null) return json(res, 413, { error: 'request too large' }, CORS);
     const request = toWebRequest(req, res, `${deps.publicUrl}${url.pathname}${url.search}`, body);
     const response = await handler.fetch(request, {
-      authInfo: { token: bearer, clientId: v.clientId, scopes: v.scopes, expiresAt: v.expiresAt, resource: new URL(cfg.resource), extra: { user: v.user } },
+      authInfo: { token: bearer, clientId: v.clientId, scopes: v.scopes, expiresAt: v.expiresAt, resource: new URL(cfg.resource), extra: { user: v.user, label: v.label } },
     });
     await sendWeb(res, response, CORS);
   }

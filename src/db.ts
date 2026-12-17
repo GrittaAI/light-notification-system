@@ -135,7 +135,8 @@ CREATE TABLE IF NOT EXISTS oauth_codes (
   resource       TEXT NOT NULL,
   scope          TEXT NOT NULL,
   created_at     TEXT NOT NULL,
-  expires_at     TEXT NOT NULL
+  expires_at     TEXT NOT NULL,
+  label          TEXT                   -- the connection's name the person typed on the consent page
 );
 -- One row per connection (a person allowed a client). Tokens are stored as sha256 only; the refresh token
 -- is replaced on every use (prev_refresh_hash catches reuse of an old one, which revokes the connection).
@@ -151,7 +152,8 @@ CREATE TABLE IF NOT EXISTS oauth_grants (
   prev_refresh_hash  TEXT,
   refresh_expires_at TEXT NOT NULL,
   created_at         TEXT NOT NULL,
-  last_used_at       TEXT
+  last_used_at       TEXT,
+  label              TEXT                -- the connection's name (e.g. "Ravi's Claude"), shown as the source of its changes
 );
 CREATE INDEX IF NOT EXISTS idx_oauth_grants_email ON oauth_grants (email);
 
@@ -403,6 +405,13 @@ function addMissingColumns(db: DB): void {
     if (!hasColumn(db, 'people', 'daily_times')) db.exec(`ALTER TABLE people ADD COLUMN daily_times TEXT`);
     if (!hasColumn(db, 'task_nudge_state', 'last_daily_at')) db.exec(`ALTER TABLE task_nudge_state ADD COLUMN last_daily_at TEXT`);
     // The standup becomes its own switch next to the per-task reminders (NULL = team default, which is on).
+    // Where a change came from: the AI connection's name and who the AI says asked (NULL = made in the app).
+    if (!hasColumn(db, 'tasks', 'created_via')) db.exec(`ALTER TABLE tasks ADD COLUMN created_via TEXT`);
+    if (!hasColumn(db, 'tasks', 'requested_by')) db.exec(`ALTER TABLE tasks ADD COLUMN requested_by TEXT`);
+    if (!hasColumn(db, 'task_updates', 'via')) db.exec(`ALTER TABLE task_updates ADD COLUMN via TEXT`);
+    if (!hasColumn(db, 'task_updates', 'requested_by')) db.exec(`ALTER TABLE task_updates ADD COLUMN requested_by TEXT`);
+    if (!hasColumn(db, 'oauth_codes', 'label')) db.exec(`ALTER TABLE oauth_codes ADD COLUMN label TEXT`);
+    if (!hasColumn(db, 'oauth_grants', 'label')) db.exec(`ALTER TABLE oauth_grants ADD COLUMN label TEXT`);
     if (!hasColumn(db, 'people', 'daily_digest')) db.exec(`ALTER TABLE people ADD COLUMN daily_digest INTEGER`);
     if (!hasColumn(db, 'task_nudge_state', 'daily_sent')) db.exec(`ALTER TABLE task_nudge_state ADD COLUMN daily_sent TEXT`);
     // Dec 2026: the team default becomes "1 hour and 10 minutes before each task" (once; people's own choices stay).

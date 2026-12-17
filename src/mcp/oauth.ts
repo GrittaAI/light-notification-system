@@ -160,12 +160,13 @@ export function checkAuthorize(db: DB, cfg: OAuthConfig, p: URLSearchParams):
 }
 
 /** Creates a single-use authorization code for the signed-in person. */
-export function issueCode(db: DB, req: AuthorizeRequest, email: string, now: Date): string {
+/** `label`: the connection's name the person typed (e.g. "Ravi's Claude"); the app's name when empty. */
+export function issueCode(db: DB, req: AuthorizeRequest, email: string, now: Date, label?: string): string {
   const code = newToken('ncode');
   db.prepare(`DELETE FROM oauth_codes WHERE expires_at <= ?`).run(now.toISOString());
-  db.prepare(`INSERT INTO oauth_codes (code_hash, client_id, email, redirect_uri, code_challenge, resource, scope, created_at, expires_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(sha(code), req.client.clientId, email, req.redirectUri, req.codeChallenge, req.resource, req.scope,
-    now.toISOString(), new Date(now.getTime() + CODE_TTL_MS).toISOString());
+  db.prepare(`INSERT INTO oauth_codes (code_hash, client_id, email, redirect_uri, code_challenge, resource, scope, created_at, expires_at, label)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(sha(code), req.client.clientId, email, req.redirectUri, req.codeChallenge, req.resource, req.scope,
+    now.toISOString(), new Date(now.getTime() + CODE_TTL_MS).toISOString(), label ?? null);
   return code;
 }
 
@@ -193,7 +194,7 @@ export function exchangeCode(db: DB, cfg: OAuthConfig, f: URLSearchParams, clien
   const verifier = f.get('code_verifier') ?? '';
   return txKeep(db, () => {
     const row = db.prepare(`SELECT * FROM oauth_codes WHERE code_hash = ?`).get(sha(code)) as
-      { client_id: string; email: string; redirect_uri: string; code_challenge: string; resource: string; scope: string; expires_at: string } | undefined;
+      { client_id: string; email: string; redirect_uri: string; code_challenge: string; resource: string; scope: string; expires_at: string; label: string | null } | undefined;
     if (row) db.prepare(`DELETE FROM oauth_codes WHERE code_hash = ?`).run(sha(code)); // single use, even when the checks below fail
     if (!row || row.expires_at <= now.toISOString()) throw new OAuthError('invalid_grant', 'the authorization code is invalid or has expired');
     if (row.client_id !== clientId) throw new OAuthError('invalid_grant', 'the code was issued to another client');
@@ -207,8 +208,8 @@ export function exchangeCode(db: DB, cfg: OAuthConfig, f: URLSearchParams, clien
     const who = principalFor(db, cfg, row.email);
     if (!who) throw new OAuthError('invalid_grant', 'this account no longer has access to Pushup Nudge');
     const nowIso = now.toISOString();
-    const info = db.prepare(`INSERT INTO oauth_grants (client_id, email, scope, resource, refresh_expires_at, created_at, last_used_at) VALUES (?, ?, ?, ?, ?, ?, ?)`)
-      .run(row.client_id, row.email, row.scope, row.resource, nowIso, nowIso, nowIso);
+    const info = db.prepare(`INSERT INTO oauth_grants (client_id, email, scope, resource, refresh_expires_at, created_at, last_used_at, label) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(row.client_id, row.email, row.scope, row.resource, nowIso, nowIso, nowIso, row.label ?? null);
     return issueTokens(db, Number(info.lastInsertRowid), now, new Date(now.getTime() + refreshTtl(who.role)).toISOString(), row.scope, null);
   });
 }
@@ -246,10 +247,10 @@ export function refreshTokens(db: DB, cfg: OAuthConfig, f: URLSearchParams, clie
 
 interface GrantRow {
   id: number; client_id: string; email: string; scope: string; resource: string; access_hash: string | null; access_expires_at: string | null;
-  refresh_hash: string | null; prev_refresh_hash: string | null; refresh_expires_at: string; created_at: string; last_used_at: string | null;
+  refresh_hash: string | null; prev_refresh_hash: string | null; refresh_expires_at: string; created_at: string; last_used_at: string | null; label?: string | null;
 }
 
-export interface VerifiedToken { user: Principal; grantId: number; clientId: string; scopes: string[]; expiresAt: number }
+export interface VerifiedToken { user: Principal; grantId: number; clientId: string; scopes: string[]; expiresAt: number; /** The connection's name (else the app's). */ label: string }
 
 /** Checks a bearer token for the MCP endpoint: known, not expired, for this resource, and the person still has access. */
 export function verifyAccessToken(db: DB, cfg: OAuthConfig, token: string, now: Date): VerifiedToken | null {
@@ -263,7 +264,8 @@ export function verifyAccessToken(db: DB, cfg: OAuthConfig, token: string, now: 
   if (!g.last_used_at || now.getTime() - Date.parse(g.last_used_at) > 60_000) {
     db.prepare(`UPDATE oauth_grants SET last_used_at = ? WHERE id = ?`).run(now.toISOString(), g.id);
   }
-  return { user, grantId: g.id, clientId: g.client_id, scopes: g.scope.split(' '), expiresAt: Math.floor(Date.parse(g.access_expires_at) / 1000) };
+  const label = g.label || (db.prepare(`SELECT client_name FROM oauth_clients WHERE client_id = ?`).get(g.client_id) as { client_name: string } | undefined)?.client_name || 'An AI app';
+  return { user, grantId: g.id, clientId: g.client_id, scopes: g.scope.split(' '), expiresAt: Math.floor(Date.parse(g.access_expires_at) / 1000), label };
 }
 
 /** RFC 7009: revokes the connection a token belongs to (unknown tokens are ignored). */
@@ -275,11 +277,17 @@ export function revokeToken(db: DB, token: string): void {
 // ---------- the person's connected apps ----------
 
 export function listConnections(db: DB, email: string, now: Date) {
-  return (db.prepare(`SELECT g.id, g.created_at, g.last_used_at, g.refresh_expires_at, c.client_name FROM oauth_grants g
+  return (db.prepare(`SELECT g.id, g.created_at, g.last_used_at, g.refresh_expires_at, g.label, c.client_name FROM oauth_grants g
       LEFT JOIN oauth_clients c ON c.client_id = g.client_id WHERE g.email = ? ORDER BY g.created_at DESC`).all(email.toLowerCase()) as
-    { id: number; created_at: string; last_used_at: string | null; refresh_expires_at: string; client_name: string | null }[])
+    { id: number; created_at: string; last_used_at: string | null; refresh_expires_at: string; label: string | null; client_name: string | null }[])
     .filter((r) => r.refresh_expires_at > now.toISOString())
-    .map((r) => ({ id: r.id, app: r.client_name ?? 'An AI app', connectedAt: r.created_at, lastUsedAt: r.last_used_at }));
+    .map((r) => ({ id: r.id, app: r.client_name ?? 'An AI app', label: r.label || r.client_name || 'An AI app', connectedAt: r.created_at, lastUsedAt: r.last_used_at }));
+}
+
+/** Renames one of the person's connections (the name shown as the source of its changes). Null when not theirs. */
+export function renameConnection(db: DB, email: string, id: number, label: string): { label: string } | null {
+  const info = db.prepare(`UPDATE oauth_grants SET label = ? WHERE id = ? AND email = ?`).run(label, id, email.toLowerCase());
+  return info.changes === 1 ? { label } : null;
 }
 
 export function disconnect(db: DB, email: string, id: number): { app: string } | null {
